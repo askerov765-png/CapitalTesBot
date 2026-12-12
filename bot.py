@@ -42,13 +42,16 @@ def create_session():
     }
 
 
-def get_market_status(headers, epic):
+def get_market_info(headers, epic):
     url = f"{BASE_URL}/api/v1/markets/{epic}"
     resp = requests.get(url, headers=headers, timeout=20)
     resp.raise_for_status()
     data = resp.json()
     snapshot = data.get("snapshot", {})
-    return snapshot.get("marketStatus", "UNKNOWN")
+    status = snapshot.get("marketStatus", "UNKNOWN")
+    bid = snapshot.get("bid")
+    offer = snapshot.get("offer")
+    return status, bid, offer
 
 
 def get_open_positions(headers):
@@ -85,9 +88,9 @@ def get_candles(headers, epic, resolution="MINUTE_15", max_bars=100):
     prices = resp.json().get("prices", [])
     candles = []
     for bar in prices:
-        high = (bar["highPrice"]["bid"] + bar["highPrice"]["ask"]) / 2
-        low = (bar["lowPrice"]["bid"] + bar["lowPrice"]["ask"]) / 2
-        close = (bar["closePrice"]["bid"] + bar["closePrice"]["ask"]) / 2
+        high = float(bar["highPrice"]["bid"])
+        low = float(bar["lowPrice"]["bid"])
+        close = float(bar["closePrice"]["bid"])
         candles.append({"high": high, "low": low, "close": close})
     return candles
 
@@ -169,11 +172,15 @@ def main():
         )
 
     headers = create_session()
-    market_status = get_market_status(headers, EPIC)
+    market_status, live_bid, live_offer = get_market_info(headers, EPIC)
     gold_positions = get_open_positions(headers)
+
+    bid_str = f"{float(live_bid):.2f}" if live_bid is not None else "N/A"
+    offer_str = f"{float(live_offer):.2f}" if live_offer is not None else "N/A"
 
     print(
         f"LIVE_TRADING={LIVE_TRADING} | Bazar statusu: {market_status} | "
+        f"Canlı Bid/Ask: {bid_str} / {offer_str} | "
         f"Açıq Qızıl mövqeləri: {len(gold_positions)}/{MAX_OPEN_POSITIONS} | "
         f"Hədəf profit: {TARGET_PROFIT_USD:.2f} USD"
     )
@@ -208,7 +215,7 @@ def main():
     atr = calc_atr(candles, 14)
 
     print(
-        f"Qiymət: {last_price:.2f} | EMA20: {ema20:.2f} | EMA50: {ema50:.2f} | "
+        f"Şam Qiyməti (Bid): {last_price:.2f} | EMA20: {ema20:.2f} | EMA50: {ema50:.2f} | "
         f"RSI: {rsi:.2f} | ATR: {atr:.2f}"
     )
 
