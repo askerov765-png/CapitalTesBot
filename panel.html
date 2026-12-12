@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Miki Bot Panel</title>
+<style>
+  body { font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; padding: 20px; max-width: 480px; margin: auto; }
+  .card { background: #1e293b; padding: 18px; border-radius: 12px; margin-bottom: 14px; }
+  label { display: block; margin-top: 10px; font-size: 14px; color: #cbd5e1; }
+  input { width: 100%; padding: 10px; margin-top: 5px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #fff; box-sizing: border-box; }
+  button { margin-top: 14px; width: 100%; padding: 12px; border: none; border-radius: 8px; font-size: 15px; font-weight: bold; cursor: pointer; background: #22c55e; color: #052e16; }
+  .status { margin-top: 12px; font-size: 14px; white-space: pre-wrap; color: #93c5fd; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h3>Miki Bot İdarəetmə Paneli</h3>
+    <label>GitHub Token (PAT)</label>
+    <input id="token" type="password" placeholder="github_pat_... və ya ghp_...">
+    <button onclick="saveToken()">Yadda Saxla</button>
+    <button onclick="toggleLive()">LIVE_TRADING Dəyiş (ON / OFF)</button>
+    <div id="status" class="status">Hazırdır.</div>
+  </div>
+
+<script>
+const OWNER = "askerov765-png";
+const REPO = "Gemini_capital_bot";
+const VAR_NAME = "LIVE_TRADING";
+
+document.getElementById("token").value = localStorage.getItem("miki_gh_token") || "";
+
+function saveToken() {
+  const t = document.getElementById("token").value.trim();
+  localStorage.setItem("miki_gh_token", t);
+  document.getElementById("status").innerText = t ? "Token yadda saxlandı." : "Token boşdur.";
+}
+
+async function toggleLive() {
+  const token = localStorage.getItem("miki_gh_token") || document.getElementById("token").value.trim();
+  const statusEl = document.getElementById("status");
+  if (!token) { statusEl.innerText = "Əvvəl token yazıb Yadda Saxla bas."; return; }
+
+  const headers = {
+    "Authorization": "Bearer " + token,
+    "Accept": "application/vnd.github+json"
+  };
+  const url = `https://api.github.com/repos/${OWNER}/${REPO}/actions/variables/${VAR_NAME}`;
+
+  try {
+    statusEl.innerText = "Yoxlanılır...";
+    const res = await fetch(url, { headers });
+    if (!res.ok) {
+      statusEl.innerText = "Xəta: " + res.status + " (Token və ya Variables icazəsini yoxla)";
+      return;
+    }
+    const data = await res.json();
+    const current = String(data.value).toLowerCase() === "true";
+    const nextVal = current ? "false" : "true";
+
+    const upd = await fetch(url, {
+      method: "PATCH",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: VAR_NAME, value: nextVal })
+    });
+
+    if (upd.ok) {
+      statusEl.innerText = `Uğurlu! LIVE_TRADING indi: ${nextVal}`;
+    } else {
+      statusEl.innerText = "Dəyişilə bilmədi. Kod: " + upd.status;
+    }
+  } catch (e) {
+    statusEl.innerText = "Şəbəkə xətası: " + e.message;
+  }
+}
+</script>
+</body>
+</html>
