@@ -8,10 +8,13 @@ IDENTIFIER = os.getenv("CAP_IDENTIFIER", "").strip()
 PASSWORD = os.getenv("CAP_PASSWORD", "").strip()
 
 LIVE_TRADING = os.getenv("LIVE_TRADING", "false").lower() == "true"
-TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "2.0"))
+MIN_TARGET_PROFIT_USD = 0.50
+RAW_TARGET_PROFIT = float(os.getenv("TARGET_PROFIT_USD", "0.50"))
+TARGET_PROFIT_USD = max(RAW_TARGET_PROFIT, MIN_TARGET_PROFIT_USD)
+
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "1"))
 EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
-TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.1"))
+TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.01"))
 
 
 def create_session():
@@ -52,14 +55,17 @@ def get_open_positions(headers):
     return gold_positions
 
 
-def close_position(headers, deal_id):
+def close_position(headers, deal_id, upl):
     if not LIVE_TRADING:
-        print(f"[DRY_RUN] Mövqe bağlanacaqdı (dealId={deal_id}), amma LIVE_TRADING=False.")
+        print(
+            f"[DRY_RUN] Mövqe bağlanacaqdı: dealId={deal_id}, "
+            f"UPL={upl:.2f} USD >= Hədəf={TARGET_PROFIT_USD:.2f} USD (LIVE_TRADING=False)."
+        )
         return
     url = f"{BASE_URL}/api/v1/positions/{deal_id}"
     resp = requests.delete(url, headers=headers, timeout=20)
     resp.raise_for_status()
-    print(f"[LIVE] Mövqe bağlandı: dealId={deal_id}")
+    print(f"[LIVE] Hədəf mənfəətdə mövqe bağlandı: dealId={deal_id}, UPL={upl:.2f} USD")
 
 
 def get_candles(headers, epic, resolution="MINUTE_15", max_bars=100):
@@ -115,10 +121,12 @@ def calc_atr(candles, period=14):
 
 
 def open_position(headers, epic, direction, size, stop_distance, profit_distance):
+    sl_rounded = round(stop_distance, 2)
+    tp_rounded = round(profit_distance, 2)
     if not LIVE_TRADING:
         print(
-            f"[DRY_RUN] Yeni {direction} əməliyyatı açılacaqdı "
-            f"(epic={epic}, size={size}, SL_dist={stop_distance:.2f}, TP_dist={profit_distance:.2f})."
+            f"[DRY_RUN] Yeni {direction} əməliyyatı açılacaqdı: "
+            f"epic={epic}, size={size}, SL_dist={sl_rounded:.2f}, TP_dist={tp_rounded:.2f}."
         )
         return
     url = f"{BASE_URL}/api/v1/positions"
@@ -127,8 +135,8 @@ def open_position(headers, epic, direction, size, stop_distance, profit_distance
         "direction": direction,
         "size": size,
         "guaranteedStop": False,
-        "stopDistance": round(stop_distance, 2),
-        "profitDistance": round(profit_distance, 2),
+        "stopDistance": sl_rounded,
+        "profitDistance": tp_rounded,
     }
     resp = requests.post(url, json=payload, headers=headers, timeout=20)
     resp.raise_for_status()
@@ -136,27 +144,41 @@ def open_position(headers, epic, direction, size, stop_distance, profit_distance
 
 
 def main():
+    if RAW_TARGET_PROFIT < MIN_TARGET_PROFIT_USD:
+        print(
+            f"Qeyd: TARGET_PROFIT_USD ({RAW_TARGET_PROFIT:.2f}) minimum həddən aşağıdır, "
+            f"{TARGET_PROFIT_USD:.2f} USD olaraq tənzimləndi."
+        )
+
     headers = create_session()
     gold_positions = get_open_positions(headers)
-    print(f"LIVE_TRADING={LIVE_TRADING} | Açıq Qızıl mövqeləri: {len(gold_positions)}/{MAX_OPEN_POSITIONS}")
+    print(
+        f"LIVE_TRADING={LIVE_TRADING} | Açıq Qızıl mövqeləri: "
+        f"{len(gold_positions)}/{MAX_OPEN_POSITIONS} | Hədəf profit: {TARGET_PROFIT_USD:.2f} USD"
+    )
 
-    # 1. Açıq mövqelərin mənfəətini yoxla və hədəfə çatanı bağla
     for pos in gold_positions:
         pos_data = pos.get("position", {})
+        market_data = pos.get("market", {})
         deal_id = pos_data.get("dealId")
+        direction = pos_data.get("direction", "?")
+        size = pos_data.get("size", "?")
         upl = float(pos_data.get("upl", 0.0))
-        print(f"Mövqe dealId={deal_id} | Cari UPL: {upl:.2f} USD (Hədəf: {TARGET_PROFIT_USD:.2f} USD)")
+        market_status = market_data.get("marketStatus", "UNKNOWN")
+        print(
+            f"Mövqe dealId={deal_id} ({direction}, size={size}, bazar={market_status}) | "
+            f"Cari UPL: {upl:.2f} USD / Hədəf: {TARGET_PROFIT_USD:.2f} USD"
+        )
         if upl >= TARGET_PROFIT_USD:
-            close_position(headers, deal_id)
+            close_position(headers, deal_id, upl)
 
-    # 2. Yeni mövqe açmaq üçün limit varsa indikatorları hesabla
     if len(gold_positions) >= MAX_OPEN_POSITIONS:
         print("Maksimum açıq mövqe limitinə çatılıb, yeni giriş axtarılmır.")
         return
 
     candles = get_candles(headers, EPIC, resolution="MINUTE_15", max_bars=80)
     if len(candles) < 60:
-        print("Kifayət qədər şam məlumatı alınmadı.")
+        print("Kifayət qədər şam məlumatı alınmadı (bazar bağlı və ya məlumat az ola bilər).")
         return
 
     closes = [c["close"] for c in candles]
@@ -178,7 +200,6 @@ def main():
     stop_distance = max(atr * 1.5, 1.0)
     profit_distance = max(atr * 2.0, 1.5)
 
-    # Siqnal şərtləri
     if ema20 > ema50 and 45 <= rsi <= 68:
         print("BUY siqnalı yarandı (EMA20 > EMA50 və RSI uyğundur).")
         open_position(headers, EPIC, "BUY", TRADE_SIZE, stop_distance, profit_distance)
