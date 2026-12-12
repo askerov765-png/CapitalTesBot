@@ -8,8 +8,8 @@ IDENTIFIER = os.getenv("CAP_IDENTIFIER", "").strip()
 PASSWORD = os.getenv("CAP_PASSWORD", "").strip()
 
 LIVE_TRADING = os.getenv("LIVE_TRADING", "false").lower() == "true"
-MIN_TARGET_PROFIT_USD = 0.50
-RAW_TARGET_PROFIT = float(os.getenv("TARGET_PROFIT_USD", "0.50"))
+MIN_TARGET_PROFIT_USD = 0.30
+RAW_TARGET_PROFIT = float(os.getenv("TARGET_PROFIT_USD", "0.30"))
 TARGET_PROFIT_USD = max(RAW_TARGET_PROFIT, MIN_TARGET_PROFIT_USD)
 
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "1"))
