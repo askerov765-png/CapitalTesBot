@@ -42,6 +42,15 @@ def create_session():
     }
 
 
+def get_market_status(headers, epic):
+    url = f"{BASE_URL}/api/v1/markets/{epic}"
+    resp = requests.get(url, headers=headers, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+    snapshot = data.get("snapshot", {})
+    return snapshot.get("marketStatus", "UNKNOWN")
+
+
 def get_open_positions(headers):
     url = f"{BASE_URL}/api/v1/positions"
     resp = requests.get(url, headers=headers, timeout=20)
@@ -120,15 +129,24 @@ def calc_atr(candles, period=14):
     return sum(trs) / period
 
 
-def open_position(headers, epic, direction, size, stop_distance, profit_distance):
+def open_position(headers, epic, direction, size, stop_distance, profit_distance, market_status):
     sl_rounded = round(stop_distance, 2)
     tp_rounded = round(profit_distance, 2)
+
+    if market_status != "TRADEABLE":
+        print(
+            f"Bazar aktiv deyil (marketStatus={market_status}), "
+            f"yeni {direction} mövqeyi açılmır."
+        )
+        return
+
     if not LIVE_TRADING:
         print(
             f"[DRY_RUN] Yeni {direction} əməliyyatı açılacaqdı: "
             f"epic={epic}, size={size}, SL_dist={sl_rounded:.2f}, TP_dist={tp_rounded:.2f}."
         )
         return
+
     url = f"{BASE_URL}/api/v1/positions"
     payload = {
         "epic": epic,
@@ -151,22 +169,23 @@ def main():
         )
 
     headers = create_session()
+    market_status = get_market_status(headers, EPIC)
     gold_positions = get_open_positions(headers)
+
     print(
-        f"LIVE_TRADING={LIVE_TRADING} | Açıq Qızıl mövqeləri: "
-        f"{len(gold_positions)}/{MAX_OPEN_POSITIONS} | Hədəf profit: {TARGET_PROFIT_USD:.2f} USD"
+        f"LIVE_TRADING={LIVE_TRADING} | Bazar statusu: {market_status} | "
+        f"Açıq Qızıl mövqeləri: {len(gold_positions)}/{MAX_OPEN_POSITIONS} | "
+        f"Hədəf profit: {TARGET_PROFIT_USD:.2f} USD"
     )
 
     for pos in gold_positions:
         pos_data = pos.get("position", {})
-        market_data = pos.get("market", {})
         deal_id = pos_data.get("dealId")
         direction = pos_data.get("direction", "?")
         size = pos_data.get("size", "?")
         upl = float(pos_data.get("upl", 0.0))
-        market_status = market_data.get("marketStatus", "UNKNOWN")
         print(
-            f"Mövqe dealId={deal_id} ({direction}, size={size}, bazar={market_status}) | "
+            f"Mövqe dealId={deal_id} ({direction}, size={size}) | "
             f"Cari UPL: {upl:.2f} USD / Hədəf: {TARGET_PROFIT_USD:.2f} USD"
         )
         if upl >= TARGET_PROFIT_USD:
@@ -202,10 +221,10 @@ def main():
 
     if ema20 > ema50 and 45 <= rsi <= 68:
         print("BUY siqnalı yarandı (EMA20 > EMA50 və RSI uyğundur).")
-        open_position(headers, EPIC, "BUY", TRADE_SIZE, stop_distance, profit_distance)
+        open_position(headers, EPIC, "BUY", TRADE_SIZE, stop_distance, profit_distance, market_status)
     elif ema20 < ema50 and 32 <= rsi <= 55:
         print("SELL siqnalı yarandı (EMA20 < EMA50 və RSI uyğundur).")
-        open_position(headers, EPIC, "SELL", TRADE_SIZE, stop_distance, profit_distance)
+        open_position(headers, EPIC, "SELL", TRADE_SIZE, stop_distance, profit_distance, market_status)
     else:
         print("Siqnal şərtləri ödənmədi, gözləmə rejimindədir.")
 
