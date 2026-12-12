@@ -1,96 +1,193 @@
 import os
 import requests
 
+BASE_URL = "https://api-capital.backend-capital.com"
 
-class CapitalRealClient:
-    def __init__(self, api_key: str, identifier: str, password: str):
-        self.base_url = "https://api-capital.backend-capital.com"
-        self.api_key = api_key
-        self.identifier = identifier
-        self.password = password
-        self.cst = None
-        self.security_token = None
+API_KEY = os.getenv("CAP_API_KEY", "").strip()
+IDENTIFIER = os.getenv("CAP_IDENTIFIER", "").strip()
+PASSWORD = os.getenv("CAP_PASSWORD", "").strip()
 
-    def login(self) -> None:
-        resp = requests.post(
-            f"{self.base_url}/api/v1/session",
-            headers={
-                "X-CAP-API-KEY": self.api_key,
-                "Content-Type": "application/json",
-            },
-            json={
-                "identifier": self.identifier,
-                "password": self.password,
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        self.cst = resp.headers.get("CST")
-        self.security_token = resp.headers.get("X-SECURITY-TOKEN")
-        if not self.cst or not self.security_token:
-            raise RuntimeError("Login uğurlu olmadı: CST və ya X-SECURITY-TOKEN tapılmadı.")
-
-    def _headers(self) -> dict:
-        if not self.cst or not self.security_token:
-            self.login()
-        return {
-            "X-CAP-API-KEY": self.api_key,
-            "CST": self.cst,
-            "X-SECURITY-TOKEN": self.security_token,
-            "Content-Type": "application/json",
-        }
-
-    def get_positions(self) -> list:
-        resp = requests.get(f"{self.base_url}/api/v1/positions", headers=self._headers(), timeout=15)
-        if resp.status_code == 401:
-            self.login()
-            resp = requests.get(f"{self.base_url}/api/v1/positions", headers=self._headers(), timeout=15)
-        resp.raise_for_status()
-        return resp.json().get("positions", [])
-
-    def close_position(self, deal_id: str, live: bool) -> dict:
-        if not live:
-            return {"mode": "DRY_RUN", "action": "CLOSE", "dealId": deal_id}
-        resp = requests.delete(
-            f"{self.base_url}/api/v1/positions/{deal_id}",
-            headers=self._headers(),
-            timeout=15,
-        )
-        resp.raise_for_status()
-        return resp.json()
+LIVE_TRADING = os.getenv("LIVE_TRADING", "false").lower() == "true"
+TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "2.0"))
+MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "1"))
+EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
+TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.1"))
 
 
-def run() -> None:
-    live = os.getenv("LIVE_TRADING", "false").strip().lower() == "true"
-    target_profit = float(os.getenv("TARGET_PROFIT_USD", "2.0"))
-    max_open = int(os.getenv("MAX_OPEN_POSITIONS", "1"))
+def create_session():
+    url = f"{BASE_URL}/api/v1/session"
+    headers = {
+        "X-CAP-API-KEY": API_KEY,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "identifier": IDENTIFIER,
+        "password": PASSWORD,
+        "encryptedPassword": False,
+    }
+    resp = requests.post(url, json=payload, headers=headers, timeout=20)
+    resp.raise_for_status()
+    cst = resp.headers.get("CST")
+    sec_token = resp.headers.get("X-SECURITY-TOKEN")
+    if not cst or not sec_token:
+        raise RuntimeError("Avtorizasiya tokenləri alınmadı.")
+    return {
+        "X-CAP-API-KEY": API_KEY,
+        "CST": cst,
+        "X-SECURITY-TOKEN": sec_token,
+        "Content-Type": "application/json",
+    }
 
-    client = CapitalRealClient(
-        api_key=os.environ["CAP_API_KEY"],
-        identifier=os.environ["CAP_IDENTIFIER"],
-        password=os.environ["CAP_PASSWORD"],
-    )
-    client.login()
 
-    positions = client.get_positions()
+def get_open_positions(headers):
+    url = f"{BASE_URL}/api/v1/positions"
+    resp = requests.get(url, headers=headers, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+    positions = data.get("positions", [])
     gold_positions = [
-        p for p in positions if p.get("market", {}).get("epic") in ("GOLD", "XAUUSD")
+        p for p in positions
+        if p.get("market", {}).get("epic") in (EPIC, "XAUUSD", "GOLD")
     ]
-    print(f"LIVE_TRADING={live} | Açıq Qızıl mövqeləri: {len(gold_positions)}/{max_open}")
+    return gold_positions
 
-    for item in gold_positions:
-        pos = item.get("position", {})
-        deal_id = pos.get("dealId")
-        pnl = pos.get("profit")
-        if pnl is None:
-            pnl = pos.get("unrealisedPnl", 0.0)
-        pnl = float(pnl)
-        print(f"Mövqe {deal_id}: cari PnL = {pnl:.2f} USD | Hədəf = {target_profit:.2f} USD")
 
-        if deal_id and pnl >= target_profit:
-            res = client.close_position(deal_id=deal_id, live=live)
-            print(f"Bağlama nəticəsi ({deal_id}): {res}")
+def close_position(headers, deal_id):
+    if not LIVE_TRADING:
+        print(f"[DRY_RUN] Mövqe bağlanacaqdı (dealId={deal_id}), amma LIVE_TRADING=False.")
+        return
+    url = f"{BASE_URL}/api/v1/positions/{deal_id}"
+    resp = requests.delete(url, headers=headers, timeout=20)
+    resp.raise_for_status()
+    print(f"[LIVE] Mövqe bağlandı: dealId={deal_id}")
+
+
+def get_candles(headers, epic, resolution="MINUTE_15", max_bars=100):
+    url = f"{BASE_URL}/api/v1/prices/{epic}"
+    params = {"resolution": resolution, "max": max_bars}
+    resp = requests.get(url, headers=headers, params=params, timeout=20)
+    resp.raise_for_status()
+    prices = resp.json().get("prices", [])
+    candles = []
+    for bar in prices:
+        high = (bar["highPrice"]["bid"] + bar["highPrice"]["ask"]) / 2
+        low = (bar["lowPrice"]["bid"] + bar["lowPrice"]["ask"]) / 2
+        close = (bar["closePrice"]["bid"] + bar["closePrice"]["ask"]) / 2
+        candles.append({"high": high, "low": low, "close": close})
+    return candles
+
+
+def calc_ema(values, period):
+    k = 2 / (period + 1)
+    ema = values[0]
+    for price in values[1:]:
+        ema = price * k + ema * (1 - k)
+    return ema
+
+
+def calc_rsi(closes, period=14):
+    if len(closes) < period + 1:
+        return 50.0
+    gains, losses = [], []
+    for i in range(1, period + 1):
+        diff = closes[-period - 1 + i] - closes[-period - 1 + i - 1]
+        gains.append(max(diff, 0.0))
+        losses.append(max(-diff, 0.0))
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def calc_atr(candles, period=14):
+    if len(candles) < period + 1:
+        return 0.0
+    trs = []
+    for i in range(-period, 0):
+        high = candles[i]["high"]
+        low = candles[i]["low"]
+        prev_close = candles[i - 1]["close"]
+        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        trs.append(tr)
+    return sum(trs) / period
+
+
+def open_position(headers, epic, direction, size, stop_distance, profit_distance):
+    if not LIVE_TRADING:
+        print(
+            f"[DRY_RUN] Yeni {direction} əməliyyatı açılacaqdı "
+            f"(epic={epic}, size={size}, SL_dist={stop_distance:.2f}, TP_dist={profit_distance:.2f})."
+        )
+        return
+    url = f"{BASE_URL}/api/v1/positions"
+    payload = {
+        "epic": epic,
+        "direction": direction,
+        "size": size,
+        "guaranteedStop": False,
+        "stopDistance": round(stop_distance, 2),
+        "profitDistance": round(profit_distance, 2),
+    }
+    resp = requests.post(url, json=payload, headers=headers, timeout=20)
+    resp.raise_for_status()
+    print(f"[LIVE] Yeni {direction} mövqeyi açıldı: {resp.json()}")
+
+
+def main():
+    headers = create_session()
+    gold_positions = get_open_positions(headers)
+    print(f"LIVE_TRADING={LIVE_TRADING} | Açıq Qızıl mövqeləri: {len(gold_positions)}/{MAX_OPEN_POSITIONS}")
+
+    # 1. Açıq mövqelərin mənfəətini yoxla və hədəfə çatanı bağla
+    for pos in gold_positions:
+        pos_data = pos.get("position", {})
+        deal_id = pos_data.get("dealId")
+        upl = float(pos_data.get("upl", 0.0))
+        print(f"Mövqe dealId={deal_id} | Cari UPL: {upl:.2f} USD (Hədəf: {TARGET_PROFIT_USD:.2f} USD)")
+        if upl >= TARGET_PROFIT_USD:
+            close_position(headers, deal_id)
+
+    # 2. Yeni mövqe açmaq üçün limit varsa indikatorları hesabla
+    if len(gold_positions) >= MAX_OPEN_POSITIONS:
+        print("Maksimum açıq mövqe limitinə çatılıb, yeni giriş axtarılmır.")
+        return
+
+    candles = get_candles(headers, EPIC, resolution="MINUTE_15", max_bars=80)
+    if len(candles) < 60:
+        print("Kifayət qədər şam məlumatı alınmadı.")
+        return
+
+    closes = [c["close"] for c in candles]
+    last_price = closes[-1]
+    ema20 = calc_ema(closes[-60:], 20)
+    ema50 = calc_ema(closes[-60:], 50)
+    rsi = calc_rsi(closes, 14)
+    atr = calc_atr(candles, 14)
+
+    print(
+        f"Qiymət: {last_price:.2f} | EMA20: {ema20:.2f} | EMA50: {ema50:.2f} | "
+        f"RSI: {rsi:.2f} | ATR: {atr:.2f}"
+    )
+
+    if atr <= 0:
+        print("ATR sıfırdır, siqnal buraxılır.")
+        return
+
+    stop_distance = max(atr * 1.5, 1.0)
+    profit_distance = max(atr * 2.0, 1.5)
+
+    # Siqnal şərtləri
+    if ema20 > ema50 and 45 <= rsi <= 68:
+        print("BUY siqnalı yarandı (EMA20 > EMA50 və RSI uyğundur).")
+        open_position(headers, EPIC, "BUY", TRADE_SIZE, stop_distance, profit_distance)
+    elif ema20 < ema50 and 32 <= rsi <= 55:
+        print("SELL siqnalı yarandı (EMA20 < EMA50 və RSI uyğundur).")
+        open_position(headers, EPIC, "SELL", TRADE_SIZE, stop_distance, profit_distance)
+    else:
+        print("Siqnal şərtləri ödənmədi, gözləmə rejimindədir.")
 
 
 if __name__ == "__main__":
-    run()
+    main()
