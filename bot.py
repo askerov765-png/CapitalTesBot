@@ -18,21 +18,25 @@ BASE_URL = (
 
 GOLD_EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
 TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.01"))
-CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE_5").strip()
+CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE_15").strip()
 
-TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.15"))
-MIN_TARGET_PROFIT_USD = float(os.getenv("MIN_TARGET_PROFIT_USD", "0.10"))
+TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.05"))
+MIN_TARGET_PROFIT_USD = float(os.getenv("MIN_TARGET_PROFIT_USD", "0.01"))
 EFFECTIVE_TARGET_USD = max(TARGET_PROFIT_USD, MIN_TARGET_PROFIT_USD)
 
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "1"))
 COUNT_ALL_POSITIONS = os.getenv("COUNT_ALL_POSITIONS", "true").lower() == "true"
 
 SL_ATR_MULT = float(os.getenv("SL_ATR_MULT", "1.5"))
-MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.0"))
+MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.5"))
 TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "2.0"))
 MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.5"))
 
-LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "300"))
+# İndikator filtrləri
+MIN_EMA_SPREAD_ATR = float(os.getenv("MIN_EMA_SPREAD_ATR", "0.25"))
+REQUIRE_POSITIVE_HIST = os.getenv("REQUIRE_POSITIVE_HIST", "true").lower() == "true"
+
+LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "60"))
 
 
 def create_session():
@@ -68,7 +72,6 @@ def get_open_positions(auth_headers):
 
 
 def close_position(auth_headers, deal_id, direction, size):
-    # 1. Üsul: DELETE /api/v1/positions/{dealId}
     del_url = f"{BASE_URL}/api/v1/positions/{deal_id}"
     resp = requests.delete(del_url, headers=auth_headers, timeout=15)
     if resp.status_code in (200, 201, 204):
@@ -77,7 +80,6 @@ def close_position(auth_headers, deal_id, direction, size):
 
     print(f"[XƏBƏRDARLIQ] DELETE uğursuz oldu ({resp.status_code}): {resp.text}")
 
-    # 2. Üsul (Fallback): POST /api/v1/positions/otc/close
     close_dir = "SELL" if direction == "BUY" else "BUY"
     fallback_url = f"{BASE_URL}/api/v1/positions/otc/close"
     payload = {
@@ -94,7 +96,7 @@ def close_position(auth_headers, deal_id, direction, size):
     return False
 
 
-def get_candles(auth_headers, epic, resolution, count=60):
+def get_candles(auth_headers, epic, resolution, count=80):
     url = f"{BASE_URL}/api/v1/prices/{epic}"
     params = {"resolution": resolution, "max": count}
     resp = requests.get(url, headers=auth_headers, params=params, timeout=15)
@@ -102,30 +104,43 @@ def get_candles(auth_headers, epic, resolution, count=60):
     return resp.json().get("prices", [])
 
 
-def calc_ema(values, period):
+def calc_ema_series(values, period):
+    if not values:
+        return []
     if len(values) < period:
-        return values[-1]
-    k = 2 / (period + 1)
+        return [sum(values) / len(values)] * len(values)
+    k = 2.0 / (period + 1.0)
+    series = []
     ema = sum(values[:period]) / period
+    series.extend([ema] * period)
     for v in values[period:]:
-        ema = v * k + ema * (1 - k)
-    return ema
+        ema = v * k + ema * (1.0 - k)
+        series.append(ema)
+    return series
 
 
-def calc_rsi(closes, period=14):
-    if len(closes) <= period:
-        return 50.0
-    gains, losses = [], []
-    for i in range(1, len(closes)):
-        diff = closes[i] - closes[i - 1]
-        gains.append(max(diff, 0.0))
-        losses.append(max(-diff, 0.0))
-    avg_gain = sum(gains[-period:]) / period
-    avg_loss = sum(losses[-period:]) / period
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
+def calc_ema(values, period):
+    series = calc_ema_series(values, period)
+    return series[-1] if series else 0.0
+
+
+def calc_macd(closes, fast=12, slow=26, signal=9):
+    if len(closes) < slow + signal:
+        return 0.0, 0.0, 0.0
+
+    ema_fast_series = calc_ema_series(closes, fast)
+    ema_slow_series = calc_ema_series(closes, slow)
+
+    macd_series = [f - s for f, s in zip(ema_fast_series, ema_slow_series)]
+    valid_macd = macd_series[slow - 1 :]
+    if len(valid_macd) < signal:
+        return macd_series[-1], 0.0, 0.0
+
+    signal_series = calc_ema_series(valid_macd, signal)
+    macd_line = valid_macd[-1]
+    signal_line = signal_series[-1]
+    hist = macd_line - signal_line
+    return macd_line, signal_line, hist
 
 
 def calc_atr(candles, period=14):
@@ -159,7 +174,7 @@ def open_position(auth_headers, epic, direction, size, stop_dist, profit_dist):
 
 
 def run_once():
-    print(f"\n[START] Rejim: {'LIVE' if LIVE_TRADING else 'DEMO'} | Hədəf: {EFFECTIVE_TARGET_USD:.2f} USD")
+    print(f"\n[START] Rejim: {'LIVE' if LIVE_TRADING else 'DEMO'} | Hədəf: {EFFECTIVE_TARGET_USD:.2f} USD | TF: {CANDLE_RESOLUTION}")
     if not (CAP_API_KEY and CAP_IDENTIFIER and CAP_PASSWORD):
         print("[XƏTA] API açarları (CAP_API_KEY / CAP_IDENTIFIER / CAP_PASSWORD) boşdur!")
         return
@@ -191,26 +206,55 @@ def run_once():
         print(f"[GÖZLƏMƏ] Aktiv mövqe sayı ({active_count}) limitə çatıb ({MAX_OPEN_POSITIONS}).")
         return
 
-    candles = get_candles(auth_headers, GOLD_EPIC, CANDLE_RESOLUTION, count=60)
-    if len(candles) < 50:
+    candles = get_candles(auth_headers, GOLD_EPIC, CANDLE_RESOLUTION, count=80)
+    if len(candles) < 55:
         print("[XƏTA] Kifayət qədər şam məlumatı gəlmədi.")
         return
 
     closes = [c["closePrice"]["bid"] for c in candles]
     last_price = closes[-1]
+    last_open = candles[-1]["openPrice"]["bid"]
+    last_close = candles[-1]["closePrice"]["bid"]
+
     ema20 = calc_ema(closes, 20)
     ema50 = calc_ema(closes, 50)
-    rsi = calc_rsi(closes, 14)
+    macd_line, signal_line, hist = calc_macd(closes, 12, 26, 9)
     atr = calc_atr(candles, 14)
+
+    ema_spread = abs(ema20 - ema50)
+    min_spread = atr * MIN_EMA_SPREAD_ATR
 
     stop_dist = max(atr * SL_ATR_MULT, MIN_STOP_LOSS)
     profit_dist = max(atr * TP_ATR_MULT, MIN_PROFIT_DIST)
 
-    print(f"[ANALİZ] Qiymət: {last_price:.2f} | EMA20: {ema20:.2f} | EMA50: {ema50:.2f} | RSI: {rsi:.1f} | ATR: {atr:.2f}")
+    print(
+        f"[ANALİZ] Qiymət: {last_price:.2f} | EMA20: {ema20:.2f} | EMA50: {ema50:.2f} "
+        f"| Spread: {ema_spread:.2f}/{min_spread:.2f} | MACD: {macd_line:.3f}/{signal_line:.3f} (H:{hist:.3f}) | ATR: {atr:.2f}"
+    )
 
-    if ema20 > ema50 and 50 < rsi < 70:
+    if ema_spread < min_spread:
+        print("[SİQNAL YOXDUR] Bazar flət/zəif trenddədir (EMA fərqi kiçikdir).")
+        return
+
+    bullish_candle = last_close > last_open
+    bearish_candle = last_close < last_open
+
+    macd_buy_ok = (macd_line > signal_line) and (hist > 0 if REQUIRE_POSITIVE_HIST else True)
+    macd_sell_ok = (macd_line < signal_line) and (hist < 0 if REQUIRE_POSITIVE_HIST else True)
+
+    if (
+        ema20 > ema50
+        and last_price > ema20
+        and bullish_candle
+        and macd_buy_ok
+    ):
         open_position(auth_headers, GOLD_EPIC, "BUY", TRADE_SIZE, stop_dist, profit_dist)
-    elif ema20 < ema50 and 30 < rsi < 50:
+    elif (
+        ema20 < ema50
+        and last_price < ema20
+        and bearish_candle
+        and macd_sell_ok
+    ):
         open_position(auth_headers, GOLD_EPIC, "SELL", TRADE_SIZE, stop_dist, profit_dist)
     else:
         print("[SİQNAL YOXDUR] Şərtlər uyğun deyil.")
