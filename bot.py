@@ -18,7 +18,7 @@ BASE_URL = (
 
 GOLD_EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
 TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.02"))
-CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE_5").strip()
+CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE").strip()
 
 TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.10"))
 MIN_TARGET_PROFIT_USD = float(os.getenv("MIN_TARGET_PROFIT_USD", "0.01"))
@@ -32,9 +32,12 @@ MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.5"))
 TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "2.0"))
 MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.5"))
 
-# Sürətli EMA20 / EMA50 filtrləri
 MIN_EMA_SPREAD_ATR = float(os.getenv("MIN_EMA_SPREAD_ATR", "0.10"))
-SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "300"))  # Stop-dan sonra 5 dəq fasilə
+SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "300"))
+
+# Dəstək / Dirənc qoruma parametrləri
+SR_LOOKBACK = int(os.getenv("SR_LOOKBACK", "20"))
+SR_BUFFER_ATR = float(os.getenv("SR_BUFFER_ATR", "0.40"))
 
 LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "20"))
 
@@ -133,6 +136,15 @@ def calc_atr(candles, period=14):
     return sum(trs[-period:]) / period
 
 
+def get_support_resistance(candles, lookback=20):
+    window = candles[-lookback - 1:-1] if len(candles) > lookback else candles[:-1]
+    if not window:
+        window = candles
+    support = min(c["lowPrice"]["bid"] for c in window)
+    resistance = max(c["highPrice"]["bid"] for c in window)
+    return support, resistance
+
+
 def open_position(auth_headers, epic, direction, size, stop_dist, profit_dist):
     url = f"{BASE_URL}/api/v1/positions"
     payload = {
@@ -226,27 +238,36 @@ def run_once():
     ema20 = calc_ema(closes, 20)
     ema50 = calc_ema(closes, 50)
     atr = calc_atr(candles[:-1], 14)
+    support, resistance = get_support_resistance(candles, SR_LOOKBACK)
 
     ema_spread = abs(ema20 - ema50)
     min_spread = atr * MIN_EMA_SPREAD_ATR
+    sr_buffer = atr * SR_BUFFER_ATR
 
     stop_dist = max(atr * SL_ATR_MULT, MIN_STOP_LOSS)
     profit_dist = max(atr * TP_ATR_MULT, MIN_PROFIT_DIST)
 
     print(
         f"[ANALİZ] Qiymət: {last_price:.2f} | EMA20: {ema20:.2f} | EMA50: {ema50:.2f} "
-        f"| Spread: {ema_spread:.2f}/{min_spread:.2f} | ATR: {atr:.2f}"
+        f"| Sup: {support:.2f} | Res: {resistance:.2f} | ATR: {atr:.2f}"
     )
 
     if ema_spread < min_spread:
         print("[SİQNAL YOXDUR] EMA20 ilə EMA50 çox yaxındır (bazar flətdir).")
         return
 
-    # Gecikməsiz: cari qiymət EMA20 tərəfdədirsə və cari şamın istiqaməti uyğundursa dərhal açır
     if ema20 > ema50 and last_price > ema20 and last_price > curr_open:
+        if (resistance - last_price) <= sr_buffer:
+            print(f"[SİQNAL BLOKLANDI] Qiymət dirəncə ({resistance:.2f}) çox yaxındır, BUY açılmır.")
+            return
         open_position(auth_headers, GOLD_EPIC, "BUY", TRADE_SIZE, stop_dist, profit_dist)
+
     elif ema20 < ema50 and last_price < ema20 and last_price < curr_open:
+        if (last_price - support) <= sr_buffer:
+            print(f"[SİQNAL BLOKLANDI] Qiymət dəstəyə ({support:.2f}) çox yaxındır, SELL açılmır.")
+            return
         open_position(auth_headers, GOLD_EPIC, "SELL", TRADE_SIZE, stop_dist, profit_dist)
+
     else:
         print("[SİQNAL YOXDUR] EMA20/EMA50 və qiymət istiqaməti uyğun deyil.")
 
