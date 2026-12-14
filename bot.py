@@ -14,6 +14,7 @@ RAW_TARGET_PROFIT = float(os.getenv("TARGET_PROFIT_USD", "0.30"))
 TARGET_PROFIT_USD = max(RAW_TARGET_PROFIT, MIN_TARGET_PROFIT_USD)
 
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "1"))
+COUNT_ALL_POSITIONS = os.getenv("COUNT_ALL_POSITIONS", "true").strip().lower() == "true"
 EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
 TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.01"))
 CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE_5").strip()
@@ -89,11 +90,19 @@ def get_open_positions(headers):
         )
     data = resp.json()
     positions = data.get("positions", [])
-    gold_positions = [
-        p for p in positions
-        if p.get("market", {}).get("epic") in (EPIC, "XAUUSD", "GOLD")
-    ]
-    return gold_positions
+
+    if COUNT_ALL_POSITIONS:
+        return positions
+
+    matched = []
+    gold_tokens = {EPIC.upper(), "XAUUSD", "GOLD", "XAU"}
+    for p in positions:
+        market = p.get("market", {})
+        pos_epic = str(market.get("epic", "")).upper()
+        inst_name = str(market.get("instrumentName", "")).upper()
+        if pos_epic in gold_tokens or "GOLD" in pos_epic or "GOLD" in inst_name or "XAU" in pos_epic:
+            matched.append(p)
+    return matched
 
 
 def close_position(headers, deal_id, upl):
@@ -216,7 +225,7 @@ def main():
 
     headers = create_session()
     market_status, live_bid, live_offer = get_market_info(headers, EPIC)
-    gold_positions = get_open_positions(headers)
+    open_positions = get_open_positions(headers)
 
     bid_str = f"{float(live_bid):.2f}" if live_bid is not None else "N/A"
     offer_str = f"{float(live_offer):.2f}" if live_offer is not None else "N/A"
@@ -224,29 +233,31 @@ def main():
     print(
         f"[START] LIVE_TRADING={LIVE_TRADING} | EPIC={EPIC} | Res={CANDLE_RESOLUTION} | "
         f"Status={market_status} | Bid/Ask={bid_str}/{offer_str} | "
-        f"Açıq mövqe={len(gold_positions)}/{MAX_OPEN_POSITIONS} | "
+        f"Açıq mövqe={len(open_positions)}/{MAX_OPEN_POSITIONS} | "
         f"Hədəf={TARGET_PROFIT_USD:.2f} USD"
     )
 
     if not LIVE_TRADING:
         print("[QEYD] LIVE_TRADING false olduğu üçün bot yalnız analiz və simulyasiya edir.")
 
-    for pos in gold_positions:
+    for pos in open_positions:
         pos_data = pos.get("position", {})
+        market_data = pos.get("market", {})
+        pos_epic = market_data.get("epic", "?")
         deal_id = pos_data.get("dealId")
         direction = pos_data.get("direction", "?")
         size = pos_data.get("size", "?")
         upl = float(pos_data.get("upl", 0.0))
         print(
-            f"[MÖVQE] dealId={deal_id} ({direction}, size={size}) | "
+            f"[MÖVQE] epic={pos_epic} | dealId={deal_id} ({direction}, size={size}) | "
             f"UPL={upl:.2f} USD / Hədəf={TARGET_PROFIT_USD:.2f} USD"
         )
         if upl >= TARGET_PROFIT_USD:
             close_position(headers, deal_id, upl)
 
-    if len(gold_positions) >= MAX_OPEN_POSITIONS:
+    if len(open_positions) >= MAX_OPEN_POSITIONS:
         print(
-            f"[SƏBƏB: LİMİT DOLUDUR] Açıq mövqe sayı ({len(gold_positions)}) "
+            f"[SƏBƏB: LİMİT DOLUDUR] Açıq mövqe sayı ({len(open_positions)}) "
             f"MAX_OPEN_POSITIONS ({MAX_OPEN_POSITIONS}) həddinə çatıb."
         )
         return
@@ -278,7 +289,6 @@ def main():
     stop_distance = max(atr * 1.5, 1.0)
     profit_distance = max(atr * 2.0, 1.5)
 
-    # RSI filtri ləğv edilib; siqnal yalnız EMA20 və EMA50-yə görə verilir.
     if ema20 > ema50:
         print(f"[SİQNAL: BUY] EMA20 > EMA50 (RSI filtri ləğv edilib, RSI={rsi:.2f}).")
         open_position(
