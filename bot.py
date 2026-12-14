@@ -9,8 +9,8 @@ IDENTIFIER = os.getenv("CAP_IDENTIFIER", "").strip()
 PASSWORD = os.getenv("CAP_PASSWORD", "").strip()
 
 LIVE_TRADING = os.getenv("LIVE_TRADING", "false").strip().lower() == "true"
-MIN_TARGET_PROFIT_USD = 0.30
-RAW_TARGET_PROFIT = float(os.getenv("TARGET_PROFIT_USD", "0.30"))
+MIN_TARGET_PROFIT_USD = float(os.getenv("MIN_TARGET_PROFIT_USD", "0.10"))
+RAW_TARGET_PROFIT = float(os.getenv("TARGET_PROFIT_USD", "0.15"))
 TARGET_PROFIT_USD = max(RAW_TARGET_PROFIT, MIN_TARGET_PROFIT_USD)
 
 SL_ATR_MULT = float(os.getenv("SL_ATR_MULT", "1.5"))
@@ -105,7 +105,12 @@ def get_open_positions(headers):
         market = p.get("market", {})
         pos_epic = str(market.get("epic", "")).upper()
         inst_name = str(market.get("instrumentName", "")).upper()
-        if pos_epic in gold_tokens or "GOLD" in pos_epic or "GOLD" in inst_name or "XAU" in pos_epic:
+        if (
+            pos_epic in gold_tokens
+            or "GOLD" in pos_epic
+            or "GOLD" in inst_name
+            or "XAU" in pos_epic
+        ):
             matched.append(p)
     return matched
 
@@ -113,18 +118,40 @@ def get_open_positions(headers):
 def close_position(headers, deal_id, upl):
     if not LIVE_TRADING:
         print(
-            f"[SEBƏB: LIVE_TRADING=false] Mövqe bağlanmadı: dealId={deal_id}, "
+            f"[SƏBƏB: LIVE_TRADING=false] Mövqe bağlanmadı: dealId={deal_id}, "
             f"UPL={upl:.2f} USD >= Hədəf={TARGET_PROFIT_USD:.2f} USD."
         )
-        return
+        return False
 
-    url = f"{BASE_URL}/api/v1/positions/{deal_id}"
-    resp = requests.delete(url, headers=headers, timeout=20)
-    if resp.status_code >= 400:
-        raise RuntimeError(
-            f"Mövqe bağlana bilmədi (dealId={deal_id}, HTTP {resp.status_code}): {resp.text}"
+    if not deal_id:
+        print(f"[XƏTA: BAĞLANMA] dealId boşdur, mövqe bağlana bilmədi (UPL={upl:.2f} USD).")
+        return False
+
+    del_url = f"{BASE_URL}/api/v1/positions/{deal_id}"
+    resp = requests.delete(del_url, headers=headers, timeout=20)
+    if resp.status_code < 400:
+        print(f"[LIVE] Hədəf mənfəətdə mövqe bağlandı: dealId={deal_id}, UPL={upl:.2f} USD")
+        return True
+
+    print(
+        f"[QEYD: BAĞLANMA] DELETE alınmadı (dealId={deal_id}, HTTP {resp.status_code}): "
+        f"{resp.text} — OTC bağlama cəhd edilir..."
+    )
+    otc_url = f"{BASE_URL}/api/v1/positions/otc/close"
+    otc_payload = {"dealId": deal_id}
+    otc_resp = requests.post(otc_url, json=otc_payload, headers=headers, timeout=20)
+    if otc_resp.status_code < 400:
+        print(
+            f"[LIVE] Mövqe OTC ilə bağlandı: dealId={deal_id}, "
+            f"UPL={upl:.2f} USD | cavab={otc_resp.text}"
         )
-    print(f"[LIVE] Hədəf mənfəətdə mövqe bağlandı: dealId={deal_id}, UPL={upl:.2f} USD")
+        return True
+
+    print(
+        f"[XƏTA: BAĞLANMA] Mövqe bağlana bilmədi (dealId={deal_id}, "
+        f"DELETE={resp.status_code}, OTC={otc_resp.status_code}): {otc_resp.text}"
+    )
+    return False
 
 
 def get_candles(headers, epic, resolution="MINUTE_5", max_bars=100):
@@ -208,7 +235,9 @@ def calc_atr(candles, period=14):
     return sum(trs) / period
 
 
-def open_position(headers, epic, direction, size, stop_distance, profit_distance, market_status):
+def open_position(
+    headers, epic, direction, size, stop_distance, profit_distance, market_status
+):
     sl_rounded = round(max(stop_distance, MIN_STOP_LOSS), 2)
     tp_rounded = round(max(profit_distance, MIN_PROFIT_DIST), 2)
 
@@ -273,6 +302,7 @@ def main():
     if not LIVE_TRADING:
         print("[QEYD] LIVE_TRADING false olduğu üçün bot yalnız analiz və simulyasiya edir.")
 
+    closed_count = 0
     for pos in open_positions:
         pos_data = pos.get("position", {})
         market_data = pos.get("market", {})
@@ -286,11 +316,19 @@ def main():
             f"UPL={upl:.2f} USD / Hədəf={TARGET_PROFIT_USD:.2f} USD"
         )
         if upl >= TARGET_PROFIT_USD:
-            close_position(headers, deal_id, upl)
+            if close_position(headers, deal_id, upl):
+                closed_count += 1
 
-    if len(open_positions) >= MAX_OPEN_POSITIONS:
+    active_positions_count = max(len(open_positions) - closed_count, 0)
+    if closed_count > 0:
         print(
-            f"[SƏBƏB: LİMİT DOLUDUR] Açıq mövqe sayı ({len(open_positions)}) "
+            f"[LOG] {closed_count} mövqe bağlandı. Qalan təxmini açıq mövqe: "
+            f"{active_positions_count}/{MAX_OPEN_POSITIONS}"
+        )
+
+    if active_positions_count >= MAX_OPEN_POSITIONS:
+        print(
+            f"[SƏBƏB: LİMİT DOLUDUR] Açıq mövqe sayı ({active_positions_count}) "
             f"MAX_OPEN_POSITIONS ({MAX_OPEN_POSITIONS}) həddinə çatıb."
         )
         return
@@ -335,7 +373,13 @@ def main():
             f"(SL_dist={stop_distance:.2f}, TP_dist={profit_distance:.2f})."
         )
         open_position(
-            headers, EPIC, "BUY", TRADE_SIZE, stop_distance, profit_distance, market_status
+            headers,
+            EPIC,
+            "BUY",
+            TRADE_SIZE,
+            stop_distance,
+            profit_distance,
+            market_status,
         )
     elif ema_bear and macd_bear:
         print(
@@ -343,7 +387,13 @@ def main():
             f"(SL_dist={stop_distance:.2f}, TP_dist={profit_distance:.2f})."
         )
         open_position(
-            headers, EPIC, "SELL", TRADE_SIZE, stop_distance, profit_distance, market_status
+            headers,
+            EPIC,
+            "SELL",
+            TRADE_SIZE,
+            stop_distance,
+            profit_distance,
+            market_status,
         )
     else:
         reasons = []
