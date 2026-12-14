@@ -20,24 +20,27 @@ GOLD_EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
 TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.02"))
 CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE").strip()
 
-TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.10"))
+TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.08"))
 MIN_TARGET_PROFIT_USD = float(os.getenv("MIN_TARGET_PROFIT_USD", "0.01"))
 EFFECTIVE_TARGET_USD = max(TARGET_PROFIT_USD, MIN_TARGET_PROFIT_USD)
 
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "1"))
 COUNT_ALL_POSITIONS = os.getenv("COUNT_ALL_POSITIONS", "true").lower() == "true"
 
-SL_ATR_MULT = float(os.getenv("SL_ATR_MULT", "1.5"))
-MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.5"))
-TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "2.0"))
+SL_ATR_MULT = float(os.getenv("SL_ATR_MULT", "1.0"))
+MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.0"))
+TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "1.8"))
 MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.5"))
 
-MIN_EMA_SPREAD_ATR = float(os.getenv("MIN_EMA_SPREAD_ATR", "0.10"))
-SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "300"))
+SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "120"))
+
+# VWAP + Geriçəkilmə (Pullback) parametrləri
+VWAP_LOOKBACK = int(os.getenv("VWAP_LOOKBACK", "60"))
+VWAP_PULLBACK_ATR = float(os.getenv("VWAP_PULLBACK_ATR", "0.60"))
 
 # Dəstək / Dirənc qoruma parametrləri
 SR_LOOKBACK = int(os.getenv("SR_LOOKBACK", "20"))
-SR_BUFFER_ATR = float(os.getenv("SR_BUFFER_ATR", "0.40"))
+SR_BUFFER_ATR = float(os.getenv("SR_BUFFER_ATR", "0.35"))
 
 LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "20"))
 
@@ -103,7 +106,7 @@ def close_position(auth_headers, deal_id, direction, size):
     return False
 
 
-def get_candles(auth_headers, epic, resolution, count=80):
+def get_candles(auth_headers, epic, resolution, count=100):
     url = f"{BASE_URL}/api/v1/prices/{epic}"
     params = {"resolution": resolution, "max": count}
     resp = requests.get(url, headers=auth_headers, params=params, timeout=15)
@@ -111,16 +114,24 @@ def get_candles(auth_headers, epic, resolution, count=80):
     return resp.json().get("prices", [])
 
 
-def calc_ema(values, period):
-    if not values:
+def calc_vwap(candles, lookback=60):
+    window = candles[-lookback:] if len(candles) >= lookback else candles
+    if not window:
         return 0.0
-    if len(values) < period:
-        return sum(values) / len(values)
-    k = 2.0 / (period + 1.0)
-    ema = sum(values[:period]) / period
-    for v in values[period:]:
-        ema = v * k + ema * (1.0 - k)
-    return ema
+
+    num = 0.0
+    den = 0.0
+    for c in window:
+        high = float(c["highPrice"]["bid"])
+        low = float(c["lowPrice"]["bid"])
+        close = float(c["closePrice"]["bid"])
+        typical_price = (high + low + close) / 3.0
+        vol = float(c.get("lastTradedVolume") or 0.0)
+        weight = vol if vol > 0 else 1.0
+        num += typical_price * weight
+        den += weight
+
+    return num / den if den > 0 else float(window[-1]["closePrice"]["bid"])
 
 
 def calc_atr(candles, period=14):
@@ -186,7 +197,7 @@ def update_position_tracking(positions):
 
 
 def run_once():
-    print(f"\n[START] Rejim: {'LIVE' if LIVE_TRADING else 'DEMO'} | Hədəf: {EFFECTIVE_TARGET_USD:.2f} USD | TF: {CANDLE_RESOLUTION}")
+    print(f"\n[START] Rejim: {'LIVE' if LIVE_TRADING else 'DEMO'} | Hədəf: {EFFECTIVE_TARGET_USD:.2f} USD | TF: {CANDLE_RESOLUTION} | VWAP-PB")
     if not (CAP_API_KEY and CAP_IDENTIFIER and CAP_PASSWORD):
         print("[XƏTA] API açarları (CAP_API_KEY / CAP_IDENTIFIER / CAP_PASSWORD) boşdur!")
         return
@@ -226,50 +237,49 @@ def run_once():
             print(f"[GÖZLƏMƏ] Stop sonrası fasilə davam edir ({rem} san. qalıb).")
             return
 
-    candles = get_candles(auth_headers, GOLD_EPIC, CANDLE_RESOLUTION, count=80)
-    if len(candles) < 55:
+    candles = get_candles(auth_headers, GOLD_EPIC, CANDLE_RESOLUTION, count=100)
+    if len(candles) < 25:
         print("[XƏTA] Kifayət qədər şam məlumatı gəlmədi.")
         return
 
-    closes = [c["closePrice"]["bid"] for c in candles]
-    last_price = closes[-1]
-    curr_open = candles[-1]["openPrice"]["bid"]
+    last_price = float(candles[-1]["closePrice"]["bid"])
+    prev_open = float(candles[-2]["openPrice"]["bid"])
+    prev_close = float(candles[-2]["closePrice"]["bid"])
 
-    ema20 = calc_ema(closes, 20)
-    ema50 = calc_ema(closes, 50)
+    vwap = calc_vwap(candles[:-1], VWAP_LOOKBACK)
     atr = calc_atr(candles[:-1], 14)
     support, resistance = get_support_resistance(candles, SR_LOOKBACK)
 
-    ema_spread = abs(ema20 - ema50)
-    min_spread = atr * MIN_EMA_SPREAD_ATR
+    pullback_zone = atr * VWAP_PULLBACK_ATR
     sr_buffer = atr * SR_BUFFER_ATR
+    dist_to_vwap = abs(last_price - vwap)
 
     stop_dist = max(atr * SL_ATR_MULT, MIN_STOP_LOSS)
     profit_dist = max(atr * TP_ATR_MULT, MIN_PROFIT_DIST)
 
     print(
-        f"[ANALİZ] Qiymət: {last_price:.2f} | EMA20: {ema20:.2f} | EMA50: {ema50:.2f} "
+        f"[ANALİZ] Qiymət: {last_price:.2f} | VWAP: {vwap:.2f} | dVWAP: {dist_to_vwap:.2f} "
         f"| Sup: {support:.2f} | Res: {resistance:.2f} | ATR: {atr:.2f}"
     )
 
-    if ema_spread < min_spread:
-        print("[SİQNAL YOXDUR] EMA20 ilə EMA50 çox yaxındır (bazar flətdir).")
+    if dist_to_vwap > pullback_zone:
+        print("[SİQNAL YOXDUR] Qiymət VWAP geriçəkilmə zonasından uzaqdır.")
         return
 
-    if ema20 > ema50 and last_price > ema20 and last_price > curr_open:
+    if last_price > vwap and prev_close > prev_open:
         if (resistance - last_price) <= sr_buffer:
             print(f"[SİQNAL BLOKLANDI] Qiymət dirəncə ({resistance:.2f}) çox yaxındır, BUY açılmır.")
             return
         open_position(auth_headers, GOLD_EPIC, "BUY", TRADE_SIZE, stop_dist, profit_dist)
 
-    elif ema20 < ema50 and last_price < ema20 and last_price < curr_open:
+    elif last_price < vwap and prev_close < prev_open:
         if (last_price - support) <= sr_buffer:
             print(f"[SİQNAL BLOKLANDI] Qiymət dəstəyə ({support:.2f}) çox yaxındır, SELL açılmır.")
             return
         open_position(auth_headers, GOLD_EPIC, "SELL", TRADE_SIZE, stop_dist, profit_dist)
 
     else:
-        print("[SİQNAL YOXDUR] EMA20/EMA50 və qiymət istiqaməti uyğun deyil.")
+        print("[SİQNAL YOXDUR] Son şam yönü VWAP geriçəkilməsi ilə üst-üstə düşmür.")
 
 
 def bot_loop():
