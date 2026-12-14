@@ -17,10 +17,10 @@ BASE_URL = (
 )
 
 GOLD_EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
-TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.01"))
+TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.02"))
 CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE_15").strip()
 
-TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.05"))
+TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.10"))
 MIN_TARGET_PROFIT_USD = float(os.getenv("MIN_TARGET_PROFIT_USD", "0.01"))
 EFFECTIVE_TARGET_USD = max(TARGET_PROFIT_USD, MIN_TARGET_PROFIT_USD)
 
@@ -32,11 +32,18 @@ MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.5"))
 TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "2.0"))
 MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.5"))
 
-# İndikator filtrləri
+# İndikator və giriş keyfiyyəti filtrləri
 MIN_EMA_SPREAD_ATR = float(os.getenv("MIN_EMA_SPREAD_ATR", "0.25"))
+MAX_EMA20_EXT_ATR = float(os.getenv("MAX_EMA20_EXT_ATR", "1.2"))
 REQUIRE_POSITIVE_HIST = os.getenv("REQUIRE_POSITIVE_HIST", "true").lower() == "true"
+SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "900"))  # Stop-dan sonra 15 dəq fasilə
 
 LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "60"))
+
+# Daxili vəziyyət (mövqe və stop izləmə)
+_state_lock = threading.Lock()
+_tracked_positions = {}  # deal_id -> last_upl
+_last_sl_timestamp = 0.0
 
 
 def create_session():
@@ -173,6 +180,30 @@ def open_position(auth_headers, epic, direction, size, stop_dist, profit_dist):
         print(f"[MÖVQE XƏTASI] ({resp.status_code}): {resp.text}")
 
 
+def update_position_tracking(positions):
+    global _last_sl_timestamp
+    now = time.time()
+    current_ids = set()
+
+    with _state_lock:
+        for item in positions:
+            pos = item.get("position", {})
+            deal_id = pos.get("dealId")
+            if not deal_id:
+                continue
+            current_ids.add(deal_id)
+            upl = float(pos.get("upl", 0.0))
+            _tracked_positions[deal_id] = upl
+
+        # Əvvəl açıq olub indi bağlanmış mövqeləri yoxla
+        closed_ids = [did for did in _tracked_positions if did not in current_ids]
+        for did in closed_ids:
+            last_upl = _tracked_positions.pop(did, 0.0)
+            if last_upl < 0:
+                _last_sl_timestamp = now
+                print(f"[COOLDOWN] Mövqe {did} mənfi UPL ({last_upl:.2f}) ilə bağlandı. {SL_COOLDOWN_SEC} san. fasilə.")
+
+
 def run_once():
     print(f"\n[START] Rejim: {'LIVE' if LIVE_TRADING else 'DEMO'} | Hədəf: {EFFECTIVE_TARGET_USD:.2f} USD | TF: {CANDLE_RESOLUTION}")
     if not (CAP_API_KEY and CAP_IDENTIFIER and CAP_PASSWORD):
@@ -181,6 +212,7 @@ def run_once():
 
     auth_headers = create_session()
     positions = get_open_positions(auth_headers)
+    update_position_tracking(positions)
 
     active_count = 0
     for item in positions:
@@ -206,38 +238,55 @@ def run_once():
         print(f"[GÖZLƏMƏ] Aktiv mövqe sayı ({active_count}) limitə çatıb ({MAX_OPEN_POSITIONS}).")
         return
 
+    with _state_lock:
+        elapsed_since_sl = time.time() - _last_sl_timestamp
+        if _last_sl_timestamp > 0 and elapsed_since_sl < SL_COOLDOWN_SEC:
+            rem = int(SL_COOLDOWN_SEC - elapsed_since_sl)
+            print(f"[GÖZLƏMƏ] Stop sonrası fasilə davam edir ({rem} san. qalıb).")
+            return
+
     candles = get_candles(auth_headers, GOLD_EPIC, CANDLE_RESOLUTION, count=80)
-    if len(candles) < 55:
+    if len(candles) < 56:
         print("[XƏTA] Kifayət qədər şam məlumatı gəlmədi.")
         return
 
-    closes = [c["closePrice"]["bid"] for c in candles]
-    last_price = closes[-1]
-    last_open = candles[-1]["openPrice"]["bid"]
-    last_close = candles[-1]["closePrice"]["bid"]
+    # Son bağlanmış şam (candles[-2]) üzərindən təsdiq, cari qiymət (candles[-1]) üzərindən mövqe
+    closed_closes = [c["closePrice"]["bid"] for c in candles[:-1]]
+    closed_candles = candles[:-1]
 
-    ema20 = calc_ema(closes, 20)
-    ema50 = calc_ema(closes, 50)
-    macd_line, signal_line, hist = calc_macd(closes, 12, 26, 9)
-    atr = calc_atr(candles, 14)
+    last_price = candles[-1]["closePrice"]["bid"]
+    prev_open = closed_candles[-1]["openPrice"]["bid"]
+    prev_close = closed_candles[-1]["closePrice"]["bid"]
+
+    ema20 = calc_ema(closed_closes, 20)
+    ema50 = calc_ema(closed_closes, 50)
+    macd_line, signal_line, hist = calc_macd(closed_closes, 12, 26, 9)
+    atr = calc_atr(closed_candles, 14)
 
     ema_spread = abs(ema20 - ema50)
     min_spread = atr * MIN_EMA_SPREAD_ATR
+    dist_from_ema20 = abs(last_price - ema20)
+    max_ext_dist = atr * MAX_EMA20_EXT_ATR
 
     stop_dist = max(atr * SL_ATR_MULT, MIN_STOP_LOSS)
     profit_dist = max(atr * TP_ATR_MULT, MIN_PROFIT_DIST)
 
     print(
         f"[ANALİZ] Qiymət: {last_price:.2f} | EMA20: {ema20:.2f} | EMA50: {ema50:.2f} "
-        f"| Spread: {ema_spread:.2f}/{min_spread:.2f} | MACD: {macd_line:.3f}/{signal_line:.3f} (H:{hist:.3f}) | ATR: {atr:.2f}"
+        f"| Spread: {ema_spread:.2f}/{min_spread:.2f} | Ext: {dist_from_ema20:.2f}/{max_ext_dist:.2f} "
+        f"| MACD: {macd_line:.3f}/{signal_line:.3f} (H:{hist:.3f}) | ATR: {atr:.2f}"
     )
 
     if ema_spread < min_spread:
         print("[SİQNAL YOXDUR] Bazar flət/zəif trenddədir (EMA fərqi kiçikdir).")
         return
 
-    bullish_candle = last_close > last_open
-    bearish_candle = last_close < last_open
+    if dist_from_ema20 > max_ext_dist:
+        print("[SİQNAL YOXDUR] Qiymət EMA20-dən həddindən artıq uzaqlaşıb (geri çəkilmə riski).")
+        return
+
+    bullish_candle = prev_close > prev_open
+    bearish_candle = prev_close < prev_open
 
     macd_buy_ok = (macd_line > signal_line) and (hist > 0 if REQUIRE_POSITIVE_HIST else True)
     macd_sell_ok = (macd_line < signal_line) and (hist < 0 if REQUIRE_POSITIVE_HIST else True)
