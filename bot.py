@@ -13,6 +13,11 @@ MIN_TARGET_PROFIT_USD = 0.30
 RAW_TARGET_PROFIT = float(os.getenv("TARGET_PROFIT_USD", "0.30"))
 TARGET_PROFIT_USD = max(RAW_TARGET_PROFIT, MIN_TARGET_PROFIT_USD)
 
+SL_ATR_MULT = float(os.getenv("SL_ATR_MULT", "1.5"))
+MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.0"))
+TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "2.0"))
+MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.5"))
+
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "1"))
 COUNT_ALL_POSITIONS = os.getenv("COUNT_ALL_POSITIONS", "true").strip().lower() == "true"
 EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
@@ -149,6 +154,31 @@ def calc_ema(values, period):
     return ema
 
 
+def calc_ema_series(values, period):
+    if not values:
+        return []
+    k = 2 / (period + 1)
+    series = [values[0]]
+    for price in values[1:]:
+        series.append(price * k + series[-1] * (1 - k))
+    return series
+
+
+def calc_macd(closes, fast_period=12, slow_period=26, signal_period=9):
+    if len(closes) < slow_period + signal_period:
+        return 0.0, 0.0, 0.0
+
+    ema_fast = calc_ema_series(closes, fast_period)
+    ema_slow = calc_ema_series(closes, slow_period)
+    macd_series = [f - s for f, s in zip(ema_fast, ema_slow)]
+    signal_series = calc_ema_series(macd_series, signal_period)
+
+    macd_val = macd_series[-1]
+    signal_val = signal_series[-1]
+    hist_val = macd_val - signal_val
+    return macd_val, signal_val, hist_val
+
+
 def calc_rsi(closes, period=14):
     if len(closes) < period + 1:
         return 50.0
@@ -179,8 +209,8 @@ def calc_atr(candles, period=14):
 
 
 def open_position(headers, epic, direction, size, stop_distance, profit_distance, market_status):
-    sl_rounded = round(stop_distance, 2)
-    tp_rounded = round(profit_distance, 2)
+    sl_rounded = round(max(stop_distance, MIN_STOP_LOSS), 2)
+    tp_rounded = round(max(profit_distance, MIN_PROFIT_DIST), 2)
 
     if market_status != "TRADEABLE":
         print(
@@ -211,7 +241,10 @@ def open_position(headers, epic, direction, size, stop_distance, profit_distance
         raise RuntimeError(
             f"Order açılmadı ({direction}, HTTP {resp.status_code}): {resp.text}"
         )
-    print(f"[LIVE] Yeni {direction} mövqeyi açıldı: {resp.json()}")
+    print(
+        f"[LIVE] Yeni {direction} mövqeyi açıldı (SL_dist={sl_rounded:.2f}, "
+        f"TP_dist={tp_rounded:.2f}): {resp.json()}"
+    )
 
 
 def main():
@@ -234,7 +267,7 @@ def main():
         f"[START] LIVE_TRADING={LIVE_TRADING} | EPIC={EPIC} | Res={CANDLE_RESOLUTION} | "
         f"Status={market_status} | Bid/Ask={bid_str}/{offer_str} | "
         f"Açıq mövqe={len(open_positions)}/{MAX_OPEN_POSITIONS} | "
-        f"Hədəf={TARGET_PROFIT_USD:.2f} USD"
+        f"Hədəf={TARGET_PROFIT_USD:.2f} USD | SL_mult={SL_ATR_MULT}"
     )
 
     if not LIVE_TRADING:
@@ -274,11 +307,13 @@ def main():
     last_price = closes[-1]
     ema20 = calc_ema(closes[-60:], 20)
     ema50 = calc_ema(closes[-60:], 50)
+    macd_val, signal_val, hist_val = calc_macd(closes)
     rsi = calc_rsi(closes, 14)
     atr = calc_atr(candles, 14)
 
     print(
         f"[ANALİZ] Close={last_price:.2f} | EMA20={ema20:.2f} | EMA50={ema50:.2f} | "
+        f"MACD={macd_val:.4f} (Sig={signal_val:.4f}, Hist={hist_val:.4f}) | "
         f"RSI={rsi:.2f} | ATR={atr:.2f}"
     )
 
@@ -286,21 +321,39 @@ def main():
         print("[SƏBƏB: ATR=0] Volatillik sıfır göründü, siqnal verilmir.")
         return
 
-    stop_distance = max(atr * 1.5, 1.0)
-    profit_distance = max(atr * 2.0, 1.5)
+    stop_distance = max(atr * SL_ATR_MULT, MIN_STOP_LOSS)
+    profit_distance = max(atr * TP_ATR_MULT, MIN_PROFIT_DIST)
 
-    if ema20 > ema50:
-        print(f"[SİQNAL: BUY] EMA20 > EMA50 (RSI filtri ləğv edilib, RSI={rsi:.2f}).")
+    ema_bull = ema20 > ema50
+    ema_bear = ema20 < ema50
+    macd_bull = macd_val > signal_val
+    macd_bear = macd_val < signal_val
+
+    if ema_bull and macd_bull:
+        print(
+            f"[SİQNAL: BUY] EMA20 > EMA50 və MACD > Signal "
+            f"(SL_dist={stop_distance:.2f}, TP_dist={profit_distance:.2f})."
+        )
         open_position(
             headers, EPIC, "BUY", TRADE_SIZE, stop_distance, profit_distance, market_status
         )
-    elif ema20 < ema50:
-        print(f"[SİQNAL: SELL] EMA20 < EMA50 (RSI filtri ləğv edilib, RSI={rsi:.2f}).")
+    elif ema_bear and macd_bear:
+        print(
+            f"[SİQNAL: SELL] EMA20 < EMA50 və MACD < Signal "
+            f"(SL_dist={stop_distance:.2f}, TP_dist={profit_distance:.2f})."
+        )
         open_position(
             headers, EPIC, "SELL", TRADE_SIZE, stop_distance, profit_distance, market_status
         )
     else:
-        print("[SƏBƏB: SİQNAL YOXDUR] EMA20 və EMA50 bərabərdir.")
+        reasons = []
+        if not ema_bull and not ema_bear:
+            reasons.append("EMA20 və EMA50 bərabərdir")
+        elif ema_bull and not macd_bull:
+            reasons.append("BUY üçün EMA20>EMA50 var, amma MACD <= Signal")
+        elif ema_bear and not macd_bear:
+            reasons.append("SELL üçün EMA20<EMA50 var, amma MACD >= Signal")
+        print(f"[SƏBƏB: SİQNAL YOXDUR] {' | '.join(reasons)}")
 
 
 if __name__ == "__main__":
