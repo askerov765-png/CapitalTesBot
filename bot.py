@@ -20,7 +20,7 @@ GOLD_EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
 TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.02"))
 CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE").strip()
 
-TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.08"))
+TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.06"))
 MIN_TARGET_PROFIT_USD = float(os.getenv("MIN_TARGET_PROFIT_USD", "0.01"))
 EFFECTIVE_TARGET_USD = max(TARGET_PROFIT_USD, MIN_TARGET_PROFIT_USD)
 
@@ -29,18 +29,18 @@ COUNT_ALL_POSITIONS = os.getenv("COUNT_ALL_POSITIONS", "true").lower() == "true"
 
 SL_ATR_MULT = float(os.getenv("SL_ATR_MULT", "1.0"))
 MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.0"))
-TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "1.8"))
-MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.5"))
+TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "1.6"))
+MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.2"))
 
-SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "120"))
+SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "45"))
 
-# VWAP + Geriçəkilmə (Pullback) parametrləri
+# Tez-tez giriş üçün VWAP + Lokal Geriçəkilmə parametrləri
 VWAP_LOOKBACK = int(os.getenv("VWAP_LOOKBACK", "60"))
-VWAP_PULLBACK_ATR = float(os.getenv("VWAP_PULLBACK_ATR", "0.60"))
+VWAP_PULLBACK_ATR = float(os.getenv("VWAP_PULLBACK_ATR", "1.50"))
 
 # Dəstək / Dirənc qoruma parametrləri
 SR_LOOKBACK = int(os.getenv("SR_LOOKBACK", "20"))
-SR_BUFFER_ATR = float(os.getenv("SR_BUFFER_ATR", "0.35"))
+SR_BUFFER_ATR = float(os.getenv("SR_BUFFER_ATR", "0.20"))
 
 LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "20"))
 
@@ -197,7 +197,7 @@ def update_position_tracking(positions):
 
 
 def run_once():
-    print(f"\n[START] Rejim: {'LIVE' if LIVE_TRADING else 'DEMO'} | Hədəf: {EFFECTIVE_TARGET_USD:.2f} USD | TF: {CANDLE_RESOLUTION} | VWAP-PB")
+    print(f"\n[START] Rejim: {'LIVE' if LIVE_TRADING else 'DEMO'} | Hədəf: {EFFECTIVE_TARGET_USD:.2f} USD | TF: {CANDLE_RESOLUTION} | VWAP-FAST")
     if not (CAP_API_KEY and CAP_IDENTIFIER and CAP_PASSWORD):
         print("[XƏTA] API açarları (CAP_API_KEY / CAP_IDENTIFIER / CAP_PASSWORD) boşdur!")
         return
@@ -245,6 +245,7 @@ def run_once():
     last_price = float(candles[-1]["closePrice"]["bid"])
     prev_open = float(candles[-2]["openPrice"]["bid"])
     prev_close = float(candles[-2]["closePrice"]["bid"])
+    prev2_close = float(candles[-3]["closePrice"]["bid"])
 
     vwap = calc_vwap(candles[:-1], VWAP_LOOKBACK)
     atr = calc_atr(candles[:-1], 14)
@@ -262,24 +263,24 @@ def run_once():
         f"| Sup: {support:.2f} | Res: {resistance:.2f} | ATR: {atr:.2f}"
     )
 
-    if dist_to_vwap > pullback_zone:
-        print("[SİQNAL YOXDUR] Qiymət VWAP geriçəkilmə zonasından uzaqdır.")
-        return
+    near_vwap = dist_to_vwap <= pullback_zone
+    local_buy_bounce = prev_close > prev_open and last_price >= prev2_close
+    local_sell_drop = prev_close < prev_open and last_price <= prev2_close
 
-    if last_price > vwap and prev_close > prev_open:
+    if last_price > vwap and (near_vwap or local_buy_bounce):
         if (resistance - last_price) <= sr_buffer:
             print(f"[SİQNAL BLOKLANDI] Qiymət dirəncə ({resistance:.2f}) çox yaxındır, BUY açılmır.")
             return
         open_position(auth_headers, GOLD_EPIC, "BUY", TRADE_SIZE, stop_dist, profit_dist)
 
-    elif last_price < vwap and prev_close < prev_open:
+    elif last_price < vwap and (near_vwap or local_sell_drop):
         if (last_price - support) <= sr_buffer:
             print(f"[SİQNAL BLOKLANDI] Qiymət dəstəyə ({support:.2f}) çox yaxındır, SELL açılmır.")
             return
         open_position(auth_headers, GOLD_EPIC, "SELL", TRADE_SIZE, stop_dist, profit_dist)
 
     else:
-        print("[SİQNAL YOXDUR] Son şam yönü VWAP geriçəkilməsi ilə üst-üstə düşmür.")
+        print("[SİQNAL YOXDUR] Tez giriş şərti hələ yaranmayıb.")
 
 
 def bot_loop():
