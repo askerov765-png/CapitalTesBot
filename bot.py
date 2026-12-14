@@ -18,7 +18,7 @@ BASE_URL = (
 
 GOLD_EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
 TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.02"))
-CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE_15").strip()
+CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE_5").strip()
 
 TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.10"))
 MIN_TARGET_PROFIT_USD = float(os.getenv("MIN_TARGET_PROFIT_USD", "0.01"))
@@ -32,11 +32,11 @@ MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.5"))
 TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "2.0"))
 MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.5"))
 
-# Yalnız EMA20 / EMA50 filtrləri
-MIN_EMA_SPREAD_ATR = float(os.getenv("MIN_EMA_SPREAD_ATR", "0.15"))
-SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "600"))
+# Sürətli EMA20 / EMA50 filtrləri
+MIN_EMA_SPREAD_ATR = float(os.getenv("MIN_EMA_SPREAD_ATR", "0.10"))
+SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "300"))  # Stop-dan sonra 5 dəq fasilə
 
-LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "60"))
+LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "20"))
 
 _state_lock = threading.Lock()
 _tracked_positions = {}
@@ -215,20 +215,17 @@ def run_once():
             return
 
     candles = get_candles(auth_headers, GOLD_EPIC, CANDLE_RESOLUTION, count=80)
-    if len(candles) < 56:
+    if len(candles) < 55:
         print("[XƏTA] Kifayət qədər şam məlumatı gəlmədi.")
         return
 
-    closed_candles = candles[:-1]
-    closed_closes = [c["closePrice"]["bid"] for c in closed_candles]
+    closes = [c["closePrice"]["bid"] for c in candles]
+    last_price = closes[-1]
+    curr_open = candles[-1]["openPrice"]["bid"]
 
-    last_price = candles[-1]["closePrice"]["bid"]
-    prev_open = closed_candles[-1]["openPrice"]["bid"]
-    prev_close = closed_candles[-1]["closePrice"]["bid"]
-
-    ema20 = calc_ema(closed_closes, 20)
-    ema50 = calc_ema(closed_closes, 50)
-    atr = calc_atr(closed_candles, 14)
+    ema20 = calc_ema(closes, 20)
+    ema50 = calc_ema(closes, 50)
+    atr = calc_atr(candles[:-1], 14)
 
     ema_spread = abs(ema20 - ema50)
     min_spread = atr * MIN_EMA_SPREAD_ATR
@@ -245,15 +242,13 @@ def run_once():
         print("[SİQNAL YOXDUR] EMA20 ilə EMA50 çox yaxındır (bazar flətdir).")
         return
 
-    bullish_candle = prev_close > prev_open
-    bearish_candle = prev_close < prev_open
-
-    if ema20 > ema50 and last_price > ema20 and bullish_candle:
+    # Gecikməsiz: cari qiymət EMA20 tərəfdədirsə və cari şamın istiqaməti uyğundursa dərhal açır
+    if ema20 > ema50 and last_price > ema20 and last_price > curr_open:
         open_position(auth_headers, GOLD_EPIC, "BUY", TRADE_SIZE, stop_dist, profit_dist)
-    elif ema20 < ema50 and last_price < ema20 and bearish_candle:
+    elif ema20 < ema50 and last_price < ema20 and last_price < curr_open:
         open_position(auth_headers, GOLD_EPIC, "SELL", TRADE_SIZE, stop_dist, profit_dist)
     else:
-        print("[SİQNAL YOXDUR] EMA20/EMA50 və şam şərti uyğun deyil.")
+        print("[SİQNAL YOXDUR] EMA20/EMA50 və qiymət istiqaməti uyğun deyil.")
 
 
 def bot_loop():
