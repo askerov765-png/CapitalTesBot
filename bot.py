@@ -32,17 +32,14 @@ MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.5"))
 TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "2.0"))
 MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.5"))
 
-# İndikator və giriş keyfiyyəti filtrləri
-MIN_EMA_SPREAD_ATR = float(os.getenv("MIN_EMA_SPREAD_ATR", "0.25"))
-MAX_EMA20_EXT_ATR = float(os.getenv("MAX_EMA20_EXT_ATR", "1.2"))
-REQUIRE_POSITIVE_HIST = os.getenv("REQUIRE_POSITIVE_HIST", "true").lower() == "true"
-SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "900"))  # Stop-dan sonra 15 dəq fasilə
+# Yalnız EMA20 / EMA50 filtrləri
+MIN_EMA_SPREAD_ATR = float(os.getenv("MIN_EMA_SPREAD_ATR", "0.15"))
+SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "600"))
 
 LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "60"))
 
-# Daxili vəziyyət (mövqe və stop izləmə)
 _state_lock = threading.Lock()
-_tracked_positions = {}  # deal_id -> last_upl
+_tracked_positions = {}
 _last_sl_timestamp = 0.0
 
 
@@ -111,43 +108,16 @@ def get_candles(auth_headers, epic, resolution, count=80):
     return resp.json().get("prices", [])
 
 
-def calc_ema_series(values, period):
+def calc_ema(values, period):
     if not values:
-        return []
+        return 0.0
     if len(values) < period:
-        return [sum(values) / len(values)] * len(values)
+        return sum(values) / len(values)
     k = 2.0 / (period + 1.0)
-    series = []
     ema = sum(values[:period]) / period
-    series.extend([ema] * period)
     for v in values[period:]:
         ema = v * k + ema * (1.0 - k)
-        series.append(ema)
-    return series
-
-
-def calc_ema(values, period):
-    series = calc_ema_series(values, period)
-    return series[-1] if series else 0.0
-
-
-def calc_macd(closes, fast=12, slow=26, signal=9):
-    if len(closes) < slow + signal:
-        return 0.0, 0.0, 0.0
-
-    ema_fast_series = calc_ema_series(closes, fast)
-    ema_slow_series = calc_ema_series(closes, slow)
-
-    macd_series = [f - s for f, s in zip(ema_fast_series, ema_slow_series)]
-    valid_macd = macd_series[slow - 1 :]
-    if len(valid_macd) < signal:
-        return macd_series[-1], 0.0, 0.0
-
-    signal_series = calc_ema_series(valid_macd, signal)
-    macd_line = valid_macd[-1]
-    signal_line = signal_series[-1]
-    hist = macd_line - signal_line
-    return macd_line, signal_line, hist
+    return ema
 
 
 def calc_atr(candles, period=14):
@@ -195,7 +165,6 @@ def update_position_tracking(positions):
             upl = float(pos.get("upl", 0.0))
             _tracked_positions[deal_id] = upl
 
-        # Əvvəl açıq olub indi bağlanmış mövqeləri yoxla
         closed_ids = [did for did in _tracked_positions if did not in current_ids]
         for did in closed_ids:
             last_upl = _tracked_positions.pop(did, 0.0)
@@ -250,9 +219,8 @@ def run_once():
         print("[XƏTA] Kifayət qədər şam məlumatı gəlmədi.")
         return
 
-    # Son bağlanmış şam (candles[-2]) üzərindən təsdiq, cari qiymət (candles[-1]) üzərindən mövqe
-    closed_closes = [c["closePrice"]["bid"] for c in candles[:-1]]
     closed_candles = candles[:-1]
+    closed_closes = [c["closePrice"]["bid"] for c in closed_candles]
 
     last_price = candles[-1]["closePrice"]["bid"]
     prev_open = closed_candles[-1]["openPrice"]["bid"]
@@ -260,53 +228,32 @@ def run_once():
 
     ema20 = calc_ema(closed_closes, 20)
     ema50 = calc_ema(closed_closes, 50)
-    macd_line, signal_line, hist = calc_macd(closed_closes, 12, 26, 9)
     atr = calc_atr(closed_candles, 14)
 
     ema_spread = abs(ema20 - ema50)
     min_spread = atr * MIN_EMA_SPREAD_ATR
-    dist_from_ema20 = abs(last_price - ema20)
-    max_ext_dist = atr * MAX_EMA20_EXT_ATR
 
     stop_dist = max(atr * SL_ATR_MULT, MIN_STOP_LOSS)
     profit_dist = max(atr * TP_ATR_MULT, MIN_PROFIT_DIST)
 
     print(
         f"[ANALİZ] Qiymət: {last_price:.2f} | EMA20: {ema20:.2f} | EMA50: {ema50:.2f} "
-        f"| Spread: {ema_spread:.2f}/{min_spread:.2f} | Ext: {dist_from_ema20:.2f}/{max_ext_dist:.2f} "
-        f"| MACD: {macd_line:.3f}/{signal_line:.3f} (H:{hist:.3f}) | ATR: {atr:.2f}"
+        f"| Spread: {ema_spread:.2f}/{min_spread:.2f} | ATR: {atr:.2f}"
     )
 
     if ema_spread < min_spread:
-        print("[SİQNAL YOXDUR] Bazar flət/zəif trenddədir (EMA fərqi kiçikdir).")
-        return
-
-    if dist_from_ema20 > max_ext_dist:
-        print("[SİQNAL YOXDUR] Qiymət EMA20-dən həddindən artıq uzaqlaşıb (geri çəkilmə riski).")
+        print("[SİQNAL YOXDUR] EMA20 ilə EMA50 çox yaxındır (bazar flətdir).")
         return
 
     bullish_candle = prev_close > prev_open
     bearish_candle = prev_close < prev_open
 
-    macd_buy_ok = (macd_line > signal_line) and (hist > 0 if REQUIRE_POSITIVE_HIST else True)
-    macd_sell_ok = (macd_line < signal_line) and (hist < 0 if REQUIRE_POSITIVE_HIST else True)
-
-    if (
-        ema20 > ema50
-        and last_price > ema20
-        and bullish_candle
-        and macd_buy_ok
-    ):
+    if ema20 > ema50 and last_price > ema20 and bullish_candle:
         open_position(auth_headers, GOLD_EPIC, "BUY", TRADE_SIZE, stop_dist, profit_dist)
-    elif (
-        ema20 < ema50
-        and last_price < ema20
-        and bearish_candle
-        and macd_sell_ok
-    ):
+    elif ema20 < ema50 and last_price < ema20 and bearish_candle:
         open_position(auth_headers, GOLD_EPIC, "SELL", TRADE_SIZE, stop_dist, profit_dist)
     else:
-        print("[SİQNAL YOXDUR] Şərtlər uyğun deyil.")
+        print("[SİQNAL YOXDUR] EMA20/EMA50 və şam şərti uyğun deyil.")
 
 
 def bot_loop():
