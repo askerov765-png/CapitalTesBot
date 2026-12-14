@@ -278,30 +278,19 @@ def main():
     stop_distance = max(atr * 1.5, 1.0)
     profit_distance = max(atr * 2.0, 1.5)
 
-    ema_bull = ema20 > ema50
-    ema_bear = ema20 < ema50
-    rsi_buy_ok = 45 <= rsi <= 68
-    rsi_sell_ok = 32 <= rsi <= 55
-
-    if ema_bull and rsi_buy_ok:
-        print("[SİQNAL: BUY] EMA20 > EMA50 və RSI 45-68 aralığındadır.")
+    # RSI filtri ləğv edilib; siqnal yalnız EMA20 və EMA50-yə görə verilir.
+    if ema20 > ema50:
+        print(f"[SİQNAL: BUY] EMA20 > EMA50 (RSI filtri ləğv edilib, RSI={rsi:.2f}).")
         open_position(
             headers, EPIC, "BUY", TRADE_SIZE, stop_distance, profit_distance, market_status
         )
-    elif ema_bear and rsi_sell_ok:
-        print("[SİQNAL: SELL] EMA20 < EMA50 və RSI 32-55 aralığındadır.")
+    elif ema20 < ema50:
+        print(f"[SİQNAL: SELL] EMA20 < EMA50 (RSI filtri ləğv edilib, RSI={rsi:.2f}).")
         open_position(
             headers, EPIC, "SELL", TRADE_SIZE, stop_distance, profit_distance, market_status
         )
     else:
-        reasons = []
-        if not ema_bull and not ema_bear:
-            reasons.append("EMA20 və EMA50 bərabərdir")
-        elif ema_bull and not rsi_buy_ok:
-            reasons.append(f"BUY üçün EMA20>EMA50 var, amma RSI={rsi:.2f} (45-68 aralığında deyil)")
-        elif ema_bear and not rsi_sell_ok:
-            reasons.append(f"SELL üçün EMA20<EMA50 var, amma RSI={rsi:.2f} (32-55 aralığında deyil)")
-        print(f"[SƏBƏB: SİQNAL YOXDUR] {' | '.join(reasons)}")
+        print("[SƏBƏB: SİQNAL YOXDUR] EMA20 və EMA50 bərabərdir.")
 
 
 if __name__ == "__main__":
