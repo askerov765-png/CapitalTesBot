@@ -34,11 +34,11 @@ IS_DEMO = get_env_any(["CAPITAL_DEMO", "IS_DEMO", "DEMO"], "false").lower() == "
 
 EPIC = get_env_any(["CAPITAL_EPIC", "EPIC"], "GOLD")
 RESOLUTION = get_env_any(["CANDLE_RESOLUTION", "RESOLUTION", "TF"], "MINUTE_2")
-TARGET_PROFIT_USD = float(get_env_any(["TARGET_PROFIT_USD"], "0.15"))
-ORDER_SIZE = float(get_env_any(["ORDER_SIZE"], "0.02"))
+TARGET_PROFIT_USD = float(get_env_any(["TARGET_PROFIT_USD"], "0.02"))
+ORDER_SIZE = float(get_env_any(["ORDER_SIZE"], "0.01"))
 MIN_BALANCE_USD = float(get_env_any(["MIN_BALANCE_USD"], "0.50"))
-ADX_MIN = float(get_env_any(["ADX_MIN"], "18.0"))
-LOOP_INTERVAL_SEC = int(get_env_any(["LOOP_INTERVAL_SEC"], "20"))
+ADX_MIN = float(get_env_any(["ADX_MIN"], "0.0"))
+LOOP_INTERVAL_SEC = int(get_env_any(["LOOP_INTERVAL_SEC"], "10"))
 PORT = int(get_env_any(["PORT"], "10000"))
 DRY_RUN = get_env_any(["DRY_RUN"], "false").lower() == "true"
 
@@ -111,29 +111,19 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-# --- AKTİV SİQNAL MƏNTİQİ ---
-def check_active_signal(df: pd.DataFrame, adx_min: float = 18.0):
-    if len(df) < 3:
+# --- ÇOX YUMŞALDILMIŞ SİQNAL MƏNTİQİ ---
+def check_ultra_soft_signal(df: pd.DataFrame, adx_min: float = 0.0):
+    if len(df) < 2:
         return None
 
-    prev = df.iloc[-2]
     curr = df.iloc[-1]
-
     if float(curr["adx"]) < adx_min:
         return None
 
-    bullish_candle = curr["close"] > curr["open"] and curr["close"] > prev["close"]
-    above_emas = curr["close"] > curr["ema20"] and curr["ema20"] >= curr["ema50"]
-    breakout_up = prev["close"] <= prev["ema20"] and curr["close"] > curr["ema20"]
-
-    if bullish_candle and (above_emas or breakout_up):
+    if curr["close"] > curr["ema20"] and curr["close"] > curr["open"]:
         return "BUY"
 
-    bearish_candle = curr["close"] < curr["open"] and curr["close"] < prev["close"]
-    below_emas = curr["close"] < curr["ema20"] and curr["ema20"] <= curr["ema50"]
-    breakout_down = prev["close"] >= prev["ema20"] and curr["close"] < curr["ema20"]
-
-    if bearish_candle and (below_emas or breakout_down):
+    if curr["close"] < curr["ema20"] and curr["close"] < curr["open"]:
         return "SELL"
 
     return None
@@ -197,7 +187,7 @@ class CapitalClient:
         curr = acc.get("currency", "USD")
         return bal, curr
 
-    def has_open_position(self, epic: str) -> bool:
+    def get_open_positions(self, epic: str):
         url = f"{BASE_URL}/positions"
         resp = self.session.get(url, headers=self._auth_headers(), timeout=15)
         if resp.status_code in (401, 403):
@@ -205,11 +195,39 @@ class CapitalClient:
             resp = self.session.get(url, headers=self._auth_headers(), timeout=15)
         resp.raise_for_status()
         positions = resp.json().get("positions", [])
+        result = []
         for item in positions:
-            market_epic = item.get("market", {}).get("epic", "")
-            if market_epic == epic:
-                return True
-        return False
+            pos = item.get("position", {})
+            mkt = item.get("market", {})
+            if mkt.get("epic", "") == epic:
+                deal_id = pos.get("dealId")
+                direction = pos.get("direction", "")
+                upl = pos.get("upl")
+                if upl is None:
+                    upl = pos.get("profit", 0.0)
+                try:
+                    pnl = float(upl)
+                except (TypeError, ValueError):
+                    pnl = 0.0
+                result.append({
+                    "dealId": deal_id,
+                    "direction": direction,
+                    "pnl": pnl,
+                })
+        return result
+
+    def close_position(self, deal_id: str, pnl: float):
+        if not deal_id:
+            return
+        if DRY_RUN:
+            print(f"[DRY_RUN] {deal_id} pozisiyası {pnl:+.2f} USD mənfəətlə bağlandı.", flush=True)
+            return
+
+        url = f"{BASE_URL}/positions/{deal_id}"
+        resp = self.session.delete(url, headers=self._auth_headers(), timeout=15)
+        if not resp.ok:
+            raise RuntimeError(f"Close {resp.status_code}: {resp.text}")
+        print(f"[CLOSE] Pozisiya bağlandı! dealId: {deal_id} | Kâr: {pnl:+.2f} USD", flush=True)
 
     def get_candles(self, epic: str, resolution: str, max_points: int = 200) -> pd.DataFrame:
         url = f"{BASE_URL}/prices/{epic}"
@@ -258,7 +276,10 @@ class CapitalClient:
         resp = self.session.post(url, headers=self._auth_headers(), json=payload, timeout=15)
         if not resp.ok:
             raise RuntimeError(f"Order {resp.status_code}: {resp.text}")
-        print(f"[ORDER] Əməliyyat açıldı: {direction} {size} {epic} (SL: {payload['stopDistance']}, TP: {payload['profitDistance']})", flush=True)
+        print(
+            f"[ORDER] Əməliyyat açıldı: {direction} {size} {epic} (Hədəf: +{TARGET_PROFIT_USD:.2f} USD, SL: {payload['stopDistance']})",
+            flush=True,
+        )
 
 
 # --- ƏSAS DÖVR ---
@@ -267,7 +288,7 @@ def main():
 
     mode_label = "DRY-RUN" if DRY_RUN else "LIVE"
     print(
-        f"[START] Rejim: {mode_label} | Hədəf: {TARGET_PROFIT_USD:.2f} USD | Size: {ORDER_SIZE:.2f} | TF: {RESOLUTION} | MinBal: {MIN_BALANCE_USD:.2f}",
+        f"[START] Rejim: {mode_label} | Hədəf: +{TARGET_PROFIT_USD:.2f} USD | Size: {ORDER_SIZE:.2f} | TF: {RESOLUTION} | Ultra-Soft EMA20",
         flush=True,
     )
 
@@ -287,15 +308,27 @@ def main():
                 time.sleep(LOOP_INTERVAL_SEC)
                 continue
 
-            if client.has_open_position(EPIC):
-                print(f"[POZİSİYA] {EPIC} üzrə artıq açıq əməliyyat var. Bağlanması gözlənilir...", flush=True)
+            open_pos = client.get_open_positions(EPIC)
+            if open_pos:
+                closed_any = False
+                for pos in open_pos:
+                    pnl = pos["pnl"]
+                    deal_id = pos["dealId"]
+                    direction = pos["direction"]
+                    print(f"[POZİSİYA] {direction} | P&L: {pnl:+.2f} USD (Hədəf: +{TARGET_PROFIT_USD:.2f} USD)", flush=True)
+                    if pnl >= TARGET_PROFIT_USD:
+                        client.close_position(deal_id, pnl)
+                        closed_any = True
+
+                if not closed_any:
+                    print(f"[POZİSİYA] +{TARGET_PROFIT_USD:.2f} USD hədəf gözlənilir...", flush=True)
                 time.sleep(LOOP_INTERVAL_SEC)
                 continue
 
             raw_df = client.get_candles(EPIC, RESOLUTION, max_points=200)
             df = compute_indicators(raw_df)
 
-            if len(df) >= 3:
+            if len(df) >= 2:
                 last_row = df.iloc[-1]
                 candle_time = str(last_row["time"])
                 close_val = float(last_row["close"])
@@ -314,16 +347,13 @@ def main():
                     if len(checked_candles) > 500:
                         checked_candles = set(list(checked_candles)[-200:])
 
-                    signal = check_active_signal(df, adx_min=ADX_MIN)
+                    signal = check_ultra_soft_signal(df, adx_min=ADX_MIN)
                     if signal in ("BUY", "SELL"):
-                        sl_dist = max(atr_val * 0.7, 0.5)
-                        tp_dist = max(atr_val * 1.1, 0.8)
+                        sl_dist = max(atr_val * 0.6, 0.5)
+                        tp_dist = max(atr_val * 0.8, 0.6)
                         client.open_position(EPIC, signal, ORDER_SIZE, sl_dist, tp_dist)
                     else:
-                        print(
-                            f"[SİQNAL YOXDUR] Qiymət istiqaməti EMA20/EMA50 və ya ADX>={int(ADX_MIN)} ilə tam üst-üstə düşmür.",
-                            flush=True,
-                        )
+                        print("[SİQNAL YOXDUR] Şam və EMA20 istiqaməti uyğun deyil.", flush=True)
             else:
                 print("[ANALİZ] İndikatorlar üçün kifayət qədər şam toplanmayıb.", flush=True)
 
