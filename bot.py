@@ -154,7 +154,8 @@ class CapitalClient:
             "password": API_PASSWORD,
         }
         resp = self.session.post(url, json=payload, headers=headers, timeout=15)
-        resp.raise_for_status()
+        if not resp.ok:
+            raise RuntimeError(f"Session {resp.status_code}: {resp.text}")
         self.cst = resp.headers.get("CST")
         self.x_security_token = resp.headers.get("X-SECURITY-TOKEN")
 
