@@ -34,12 +34,12 @@ MIN_STOP_LOSS = float(os.getenv("MIN_STOP_LOSS", "1.0"))
 TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "1.6"))
 MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.2"))
 
-SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "45"))
+SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "60"))
 
-# EMA20 / EMA50 + Tez geriçəkilmə parametrləri
+# EMA20 / EMA50 + Təmiz geriçəkilmə parametrləri
 EMA_FAST_PERIOD = int(os.getenv("EMA_FAST_PERIOD", "20"))
 EMA_SLOW_PERIOD = int(os.getenv("EMA_SLOW_PERIOD", "50"))
-EMA_PULLBACK_ATR = float(os.getenv("EMA_PULLBACK_ATR", "1.20"))
+EMA_PULLBACK_ATR = float(os.getenv("EMA_PULLBACK_ATR", "0.70"))
 
 LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "20"))
 
@@ -260,7 +260,6 @@ def run_once():
     last_price = float(candles[-1]["closePrice"]["bid"])
     prev_open = float(candles[-2]["openPrice"]["bid"])
     prev_close = float(candles[-2]["closePrice"]["bid"])
-    prev2_close = float(candles[-3]["closePrice"]["bid"])
 
     atr = calc_atr(candles[:-1], 14)
     pullback_zone = atr * EMA_PULLBACK_ATR
@@ -275,15 +274,15 @@ def run_once():
     )
 
     near_ema20 = dist_to_ema20 <= pullback_zone
-    fast_buy_pullback = prev_close > prev_open and last_price >= prev2_close
-    fast_sell_pullback = prev_close < prev_open and last_price <= prev2_close
+    bullish_candle = prev_close > prev_open
+    bearish_candle = prev_close < prev_open
 
-    if ema20 > ema50 and last_price >= ema50 and (near_ema20 or fast_buy_pullback):
+    if ema20 > ema50 and last_price > ema20 and near_ema20 and bullish_candle:
         open_position(auth_headers, GOLD_EPIC, "BUY", TRADE_SIZE, stop_dist, profit_dist)
-    elif ema20 < ema50 and last_price <= ema50 and (near_ema20 or fast_sell_pullback):
+    elif ema20 < ema50 and last_price < ema20 and near_ema20 and bearish_candle:
         open_position(auth_headers, GOLD_EPIC, "SELL", TRADE_SIZE, stop_dist, profit_dist)
     else:
-        print("[SİQNAL YOXDUR] EMA20/EMA50 və tez giriş şərti hələ yaranmayıb.")
+        print("[SİQNAL YOXDUR] EMA20/EMA50 geriçəkilmə şərti hələ yaranmayıb.")
 
 
 def bot_loop():
