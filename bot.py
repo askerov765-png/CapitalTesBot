@@ -35,8 +35,9 @@ IS_DEMO = get_env_any(["CAPITAL_DEMO", "IS_DEMO", "DEMO"], "false").lower() == "
 EPIC = get_env_any(["CAPITAL_EPIC", "EPIC"], "GOLD")
 RESOLUTION = get_env_any(["CANDLE_RESOLUTION", "RESOLUTION", "TF"], "MINUTE_2")
 TARGET_PROFIT_USD = float(get_env_any(["TARGET_PROFIT_USD"], "0.02"))
+MAX_LOSS_USD = float(get_env_any(["MAX_LOSS_USD"], "0.1"))
 ORDER_SIZE = float(get_env_any(["ORDER_SIZE"], "0.01"))
-MIN_BALANCE_USD = float(get_env_any(["MIN_BALANCE_USD"], "0.50"))
+MIN_BALANCE_USD = float(get_env_any(["MIN_BALANCE_USD"], "0.20"))
 ADX_MIN = float(get_env_any(["ADX_MIN"], "0.0"))
 LOOP_INTERVAL_SEC = int(get_env_any(["LOOP_INTERVAL_SEC"], "10"))
 PORT = int(get_env_any(["PORT"], "10000"))
@@ -216,29 +217,40 @@ class CapitalClient:
                 })
         return result
 
-    def close_position(self, deal_id: str, pnl: float):
+    def close_position(self, deal_id: str, pnl: float, reason: str = "HƏDƏF"):
         if not deal_id:
             return
         if DRY_RUN:
-            print(f"[DRY_RUN] {deal_id} pozisiyası {pnl:+.2f} USD mənfəətlə bağlandı.", flush=True)
+            print(f"[DRY_RUN] [{reason}] {deal_id} pozisiyası {pnl:+.2f} USD ilə bağlandı.", flush=True)
             return
 
         url = f"{BASE_URL}/positions/{deal_id}"
         resp = self.session.delete(url, headers=self._auth_headers(), timeout=15)
         if not resp.ok:
             raise RuntimeError(f"Close {resp.status_code}: {resp.text}")
-        print(f"[CLOSE] Pozisiya bağlandı! dealId: {deal_id} | Kâr: {pnl:+.2f} USD", flush=True)
+        print(f"[CLOSE] [{reason}] Pozisiya bağlandı! dealId: {deal_id} | P&L: {pnl:+.2f} USD", flush=True)
 
-    def get_candles(self, epic: str, resolution: str, max_points: int = 200) -> pd.DataFrame:
+    def _fetch_prices_raw(self, epic: str, resolution: str, max_points: int):
         url = f"{BASE_URL}/prices/{epic}"
         params = {"resolution": resolution, "max": max_points}
         resp = self.session.get(url, headers=self._auth_headers(), params=params, timeout=15)
         if resp.status_code in (401, 403):
             self.create_session()
             resp = self.session.get(url, headers=self._auth_headers(), params=params, timeout=15)
-        resp.raise_for_status()
+        if not resp.ok:
+            raise RuntimeError(f"Prices {resolution} {resp.status_code}: {resp.text}")
+        return resp.json().get("prices", [])
 
-        prices = resp.json().get("prices", [])
+    def get_candles(self, epic: str, resolution: str, max_points: int = 120) -> pd.DataFrame:
+        try:
+            prices = self._fetch_prices_raw(epic, resolution, max_points)
+        except Exception as exc:
+            if resolution != "MINUTE_2":
+                print(f"[TF FALLBACK] {resolution} alınmadı ({exc}), MINUTE_2 sınanır...", flush=True)
+                prices = self._fetch_prices_raw(epic, "MINUTE_2", max_points)
+            else:
+                raise
+
         rows = []
         for p in prices:
             dt = p.get("snapshotTimeUTC") or p.get("snapshotTime")
@@ -277,7 +289,7 @@ class CapitalClient:
         if not resp.ok:
             raise RuntimeError(f"Order {resp.status_code}: {resp.text}")
         print(
-            f"[ORDER] Əməliyyat açıldı: {direction} {size} {epic} (Hədəf: +{TARGET_PROFIT_USD:.2f} USD, SL: {payload['stopDistance']})",
+            f"[ORDER] Əməliyyat açıldı: {direction} {size} {epic} (TP: +{TARGET_PROFIT_USD:.2f} USD, Stop: -{MAX_LOSS_USD:.2f} USD)",
             flush=True,
         )
 
@@ -288,12 +300,13 @@ def main():
 
     mode_label = "DRY-RUN" if DRY_RUN else "LIVE"
     print(
-        f"[START] Rejim: {mode_label} | Hədəf: +{TARGET_PROFIT_USD:.2f} USD | Size: {ORDER_SIZE:.2f} | TF: {RESOLUTION} | Ultra-Soft EMA20",
+        f"[START] Rejim: {mode_label} | TP: +{TARGET_PROFIT_USD:.2f} USD | Stop: -{MAX_LOSS_USD:.2f} USD | Size: {ORDER_SIZE:.2f} | TF: {RESOLUTION}",
         flush=True,
     )
 
     client = CapitalClient()
     checked_candles = set()
+    stop_limit_usd = -abs(MAX_LOSS_USD)
 
     while True:
         try:
@@ -315,17 +328,26 @@ def main():
                     pnl = pos["pnl"]
                     deal_id = pos["dealId"]
                     direction = pos["direction"]
-                    print(f"[POZİSİYA] {direction} | P&L: {pnl:+.2f} USD (Hədəf: +{TARGET_PROFIT_USD:.2f} USD)", flush=True)
+                    print(
+                        f"[POZİSİYA] {direction} | P&L: {pnl:+.2f} USD (TP: +{TARGET_PROFIT_USD:.2f} | Stop: {stop_limit_usd:+.2f})",
+                        flush=True,
+                    )
                     if pnl >= TARGET_PROFIT_USD:
-                        client.close_position(deal_id, pnl)
+                        client.close_position(deal_id, pnl, reason="TP_2_CENT")
+                        closed_any = True
+                    elif pnl <= stop_limit_usd:
+                        client.close_position(deal_id, pnl, reason="STOP_10_CENT")
                         closed_any = True
 
                 if not closed_any:
-                    print(f"[POZİSİYA] +{TARGET_PROFIT_USD:.2f} USD hədəf gözlənilir...", flush=True)
+                    print(
+                        f"[POZİSİYA] +{TARGET_PROFIT_USD:.2f} / {stop_limit_usd:+.2f} USD səviyyəsi gözlənilir...",
+                        flush=True,
+                    )
                 time.sleep(LOOP_INTERVAL_SEC)
                 continue
 
-            raw_df = client.get_candles(EPIC, RESOLUTION, max_points=200)
+            raw_df = client.get_candles(EPIC, RESOLUTION, max_points=120)
             df = compute_indicators(raw_df)
 
             if len(df) >= 2:
