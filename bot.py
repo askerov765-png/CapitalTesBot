@@ -18,9 +18,22 @@ BASE_URL = (
 
 GOLD_EPIC = os.getenv("GOLD_EPIC", "GOLD").strip()
 TRADE_SIZE = float(os.getenv("TRADE_SIZE", "0.01"))
-CANDLE_RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE").strip()
 
-TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.06"))
+_raw_res = os.getenv("CANDLE_RESOLUTION", "MINUTE_5").strip().upper()
+RESOLUTION_MAP = {
+    "1M": "MINUTE",
+    "5M": "MINUTE_5",
+    "5MINUTE": "MINUTE_5",
+    "15M": "MINUTE_15",
+    "15MINUTE": "MINUTE_15",
+    "30M": "MINUTE_30",
+    "30MINUTE": "MINUTE_30",
+    "1H": "HOUR",
+    "4H": "HOUR_4",
+}
+CANDLE_RESOLUTION = RESOLUTION_MAP.get(_raw_res, _raw_res)
+
+TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.15"))
 MIN_TARGET_PROFIT_USD = float(os.getenv("MIN_TARGET_PROFIT_USD", "0.01"))
 EFFECTIVE_TARGET_USD = max(TARGET_PROFIT_USD, MIN_TARGET_PROFIT_USD)
 
@@ -36,16 +49,18 @@ MIN_PROFIT_DIST = float(os.getenv("MIN_PROFIT_DIST", "1.2"))
 
 SL_COOLDOWN_SEC = int(os.getenv("SL_COOLDOWN_SEC", "60"))
 
-# EMA20 / EMA50 + Təmiz geriçəkilmə parametrləri
+# EMA20 / EMA50 / ADX parametrləri
 EMA_FAST_PERIOD = int(os.getenv("EMA_FAST_PERIOD", "20"))
 EMA_SLOW_PERIOD = int(os.getenv("EMA_SLOW_PERIOD", "50"))
-EMA_PULLBACK_ATR = float(os.getenv("EMA_PULLBACK_ATR", "0.70"))
+ADX_PERIOD = int(os.getenv("ADX_PERIOD", "14"))
+ADX_MIN_THRESHOLD = float(os.getenv("ADX_MIN_THRESHOLD", "20.0"))
 
 LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "20"))
 
 _state_lock = threading.Lock()
 _tracked_positions = {}
 _last_sl_timestamp = 0.0
+_last_traded_candle_key = None
 
 
 def create_session():
@@ -120,7 +135,7 @@ def close_position(auth_headers, deal_id, direction, size):
     return False
 
 
-def get_candles(auth_headers, epic, resolution, count=120):
+def get_candles(auth_headers, epic, resolution, count=140):
     url = f"{BASE_URL}/api/v1/prices/{epic}"
     params = {"resolution": resolution, "max": count}
     resp = requests.get(url, headers=auth_headers, params=params, timeout=15)
@@ -128,14 +143,17 @@ def get_candles(auth_headers, epic, resolution, count=120):
     return resp.json().get("prices", [])
 
 
-def calc_ema(values, period):
+def calc_ema_series(values, period):
     if not values or len(values) < period:
-        return None
+        return []
     k = 2.0 / (period + 1)
+    series = [None] * (period - 1)
     ema = sum(values[:period]) / period
+    series.append(ema)
     for val in values[period:]:
         ema = (val - ema) * k + ema
-    return ema
+        series.append(ema)
+    return series
 
 
 def calc_atr(candles, period=14):
@@ -151,6 +169,68 @@ def calc_atr(candles, period=14):
     return sum(trs[-period:]) / period
 
 
+def calc_adx(candles, period=14):
+    if len(candles) < period * 2 + 2:
+        return None
+
+    highs = [float(c["highPrice"]["bid"]) for c in candles]
+    lows = [float(c["lowPrice"]["bid"]) for c in candles]
+    closes = [float(c["closePrice"]["bid"]) for c in candles]
+
+    trs = []
+    plus_dms = []
+    minus_dms = []
+
+    for i in range(1, len(candles)):
+        up_move = highs[i] - highs[i - 1]
+        down_move = lows[i - 1] - lows[i]
+
+        plus_dm = up_move if (up_move > down_move and up_move > 0) else 0.0
+        minus_dm = down_move if (down_move > up_move and down_move > 0) else 0.0
+
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        trs.append(tr)
+        plus_dms.append(plus_dm)
+        minus_dms.append(minus_dm)
+
+    if len(trs) < period * 2:
+        return None
+
+    sm_tr = sum(trs[:period])
+    sm_plus = sum(plus_dms[:period])
+    sm_minus = sum(minus_dms[:period])
+
+    dxs = []
+    for i in range(period, len(trs)):
+        if i > period:
+            sm_tr = sm_tr - (sm_tr / period) + trs[i]
+            sm_plus = sm_plus - (sm_plus / period) + plus_dms[i]
+            sm_minus = sm_minus - (sm_minus / period) + minus_dms[i]
+
+        if sm_tr <= 0:
+            continue
+
+        plus_di = 100.0 * (sm_plus / sm_tr)
+        minus_di = 100.0 * (sm_minus / sm_tr)
+        di_sum = plus_di + minus_di
+        if di_sum > 0:
+            dx = 100.0 * abs(plus_di - minus_di) / di_sum
+            dxs.append(dx)
+
+    if len(dxs) < period:
+        return None
+
+    adx = sum(dxs[:period]) / period
+    for dx in dxs[period:]:
+        adx = ((adx * (period - 1)) + dx) / period
+
+    return adx
+
+
 def open_position(auth_headers, epic, direction, size, stop_dist, profit_dist):
     url = f"{BASE_URL}/api/v1/positions"
     payload = {
@@ -164,8 +244,9 @@ def open_position(auth_headers, epic, direction, size, stop_dist, profit_dist):
     resp = requests.post(url, json=payload, headers=auth_headers, timeout=15)
     if resp.status_code in (200, 201):
         print(f"[YENİ MÖVQE] {direction} {epic} | Size: {size} | SL: {stop_dist:.2f} | TP: {profit_dist:.2f}")
-    else:
-        print(f"[MÖVQE XƏTASI] ({resp.status_code}): {resp.text}")
+        return True
+    print(f"[MÖVQE XƏTASI] ({resp.status_code}): {resp.text}")
+    return False
 
 
 def update_position_tracking(positions):
@@ -192,9 +273,11 @@ def update_position_tracking(positions):
 
 
 def run_once():
+    global _last_traded_candle_key
+
     print(
         f"\n[START] Rejim: {'LIVE' if LIVE_TRADING else 'DEMO'} | Hədəf: {EFFECTIVE_TARGET_USD:.2f} USD "
-        f"| Size: {TRADE_SIZE} | TF: {CANDLE_RESOLUTION} | EMA{EMA_FAST_PERIOD}/EMA{EMA_SLOW_PERIOD}"
+        f"| Size: {TRADE_SIZE} | TF: {CANDLE_RESOLUTION} | EMA{EMA_FAST_PERIOD}/EMA{EMA_SLOW_PERIOD} + ADX>{ADX_MIN_THRESHOLD:.0f}"
     )
     if not (CAP_API_KEY and CAP_IDENTIFIER and CAP_PASSWORD):
         print("[XƏTA] API açarları (CAP_API_KEY / CAP_IDENTIFIER / CAP_PASSWORD) boşdur!")
@@ -243,46 +326,73 @@ def run_once():
             print(f"[GÖZLƏMƏ] Stop sonrası fasilə davam edir ({rem} san. qalıb).")
             return
 
-    needed_candles = max(EMA_SLOW_PERIOD + 10, 70)
+    needed_candles = max(EMA_SLOW_PERIOD + ADX_PERIOD * 3 + 10, 120)
     candles = get_candles(auth_headers, GOLD_EPIC, CANDLE_RESOLUTION, count=needed_candles)
-    if len(candles) < EMA_SLOW_PERIOD + 3:
-        print("[XƏTA] EMA50 hesablamaq üçün kifayət qədər şam gəlmədi.")
+    if len(candles) < EMA_SLOW_PERIOD + ADX_PERIOD + 5:
+        print("[XƏTA] EMA və ADX hesablamaq üçün kifayət qədər şam gəlmədi.")
         return
 
-    closes = [float(c["closePrice"]["bid"]) for c in candles[:-1]]
-    ema20 = calc_ema(closes, EMA_FAST_PERIOD)
-    ema50 = calc_ema(closes, EMA_SLOW_PERIOD)
+    # Yalnız tam bağlanmış şamlar (son şam hələ açıq ola bilər)
+    closed_candles = candles[:-1]
+    closes = [float(c["closePrice"]["bid"]) for c in closed_candles]
 
-    if ema20 is None or ema50 is None:
-        print("[XƏTA] EMA20 / EMA50 hesablana bilmədi.")
+    ema20_series = calc_ema_series(closes, EMA_FAST_PERIOD)
+    ema50_series = calc_ema_series(closes, EMA_SLOW_PERIOD)
+    adx = calc_adx(closed_candles, ADX_PERIOD)
+
+    if (
+        not ema20_series
+        or not ema50_series
+        or ema20_series[-1] is None
+        or ema20_series[-2] is None
+        or ema50_series[-1] is None
+        or ema50_series[-2] is None
+        or adx is None
+    ):
+        print("[XƏTA] EMA20 / EMA50 / ADX göstəriciləri hesablana bilmədi.")
         return
 
-    last_price = float(candles[-1]["closePrice"]["bid"])
-    prev_open = float(candles[-2]["openPrice"]["bid"])
-    prev_close = float(candles[-2]["closePrice"]["bid"])
+    last_closed = closed_candles[-1]
+    candle_key = (
+        last_closed.get("snapshotTimeUTC")
+        or last_closed.get("snapshotTime")
+        or str(len(closed_candles))
+    )
 
-    atr = calc_atr(candles[:-1], 14)
-    pullback_zone = atr * EMA_PULLBACK_ATR
-    dist_to_ema20 = abs(last_price - ema20)
+    prev_ema20 = ema20_series[-2]
+    prev_ema50 = ema50_series[-2]
+    curr_ema20 = ema20_series[-1]
+    curr_ema50 = ema50_series[-1]
+    closed_price = float(last_closed["closePrice"]["bid"])
 
+    atr = calc_atr(closed_candles, 14)
     stop_dist = max(atr * SL_ATR_MULT, MIN_STOP_LOSS)
     profit_dist = max(atr * TP_ATR_MULT, MIN_PROFIT_DIST)
 
     print(
-        f"[ANALİZ] Qiymət: {last_price:.2f} | EMA20: {ema20:.2f} | EMA50: {ema50:.2f} "
-        f"| dEMA20: {dist_to_ema20:.2f} | ATR: {atr:.2f}"
+        f"[ANALİZ] Bağlı Şam: {candle_key} | Close: {closed_price:.2f} | EMA20: {curr_ema20:.2f} "
+        f"| EMA50: {curr_ema50:.2f} | ADX: {adx:.2f} | ATR: {atr:.2f}"
     )
 
-    near_ema20 = dist_to_ema20 <= pullback_zone
-    bullish_candle = prev_close > prev_open
-    bearish_candle = prev_close < prev_open
+    if _last_traded_candle_key == candle_key:
+        print("[GÖZLƏMƏ] Bu bağlı şam üçün artıq giriş edilib, növbəti şam bağlanışı gözlənilir.")
+        return
 
-    if ema20 > ema50 and last_price > ema20 and near_ema20 and bullish_candle:
-        open_position(auth_headers, GOLD_EPIC, "BUY", TRADE_SIZE, stop_dist, profit_dist)
-    elif ema20 < ema50 and last_price < ema20 and near_ema20 and bearish_candle:
-        open_position(auth_headers, GOLD_EPIC, "SELL", TRADE_SIZE, stop_dist, profit_dist)
+    cross_up = (prev_ema20 <= prev_ema50) and (curr_ema20 > curr_ema50)
+    cross_down = (prev_ema20 >= prev_ema50) and (curr_ema20 < curr_ema50)
+    adx_ok = adx > ADX_MIN_THRESHOLD
+
+    buy_signal = cross_up and (closed_price > curr_ema20) and (closed_price > curr_ema50) and adx_ok
+    sell_signal = cross_down and (closed_price < curr_ema20) and (closed_price < curr_ema50) and adx_ok
+
+    if buy_signal:
+        if open_position(auth_headers, GOLD_EPIC, "BUY", TRADE_SIZE, stop_dist, profit_dist):
+            _last_traded_candle_key = candle_key
+    elif sell_signal:
+        if open_position(auth_headers, GOLD_EPIC, "SELL", TRADE_SIZE, stop_dist, profit_dist):
+            _last_traded_candle_key = candle_key
     else:
-        print("[SİQNAL YOXDUR] EMA20/EMA50 geriçəkilmə şərti hələ yaranmayıb.")
+        print("[SİQNAL YOXDUR] EMA20/EMA50 kəsişmə, bağlanış təsdiqi və ya ADX>20 şərti ödənməyib.")
 
 
 def bot_loop():
