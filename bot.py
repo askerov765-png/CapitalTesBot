@@ -7,21 +7,40 @@ import pandas as pd
 import numpy as np
 
 
-# --- AYARLAR (Environment Variables) ---
-API_KEY = os.getenv("CAPITAL_API_KEY", "").strip()
-IDENTIFIER = os.getenv("CAPITAL_IDENTIFIER", "").strip()
-API_PASSWORD = os.getenv("CAPITAL_PASSWORD", "").strip()
-IS_DEMO = os.getenv("CAPITAL_DEMO", "false").strip().lower() == "true"
+def get_env_any(names, default=""):
+    for name in names:
+        val = os.getenv(name)
+        if val is not None and val.strip() != "":
+            return val.strip()
+    return default
 
-EPIC = os.getenv("CAPITAL_EPIC", "GOLD").strip()
-RESOLUTION = os.getenv("CANDLE_RESOLUTION", "MINUTE_2").strip()
-TARGET_PROFIT_USD = float(os.getenv("TARGET_PROFIT_USD", "0.15"))
-ORDER_SIZE = float(os.getenv("ORDER_SIZE", "0.02"))
-MIN_BALANCE_USD = float(os.getenv("MIN_BALANCE_USD", "1.50"))
-ADX_MIN = float(os.getenv("ADX_MIN", "20.0"))
-LOOP_INTERVAL_SEC = int(os.getenv("LOOP_INTERVAL_SEC", "20"))
-PORT = int(os.getenv("PORT", "10000"))
-DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() == "true"
+
+# --- AYARLAR (Environment Variables) ---
+API_KEY = get_env_any(["CAPITAL_API_KEY", "API_KEY", "CAP_API_KEY"])
+IDENTIFIER = get_env_any([
+    "CAPITAL_IDENTIFIER",
+    "IDENTIFIER",
+    "CAP_IDENTIFIER",
+    "CAPITAL_EMAIL",
+    "EMAIL",
+])
+API_PASSWORD = get_env_any([
+    "CAPITAL_PASSWORD",
+    "API_PASSWORD",
+    "CAP_PASSWORD",
+    "PASSWORD",
+])
+IS_DEMO = get_env_any(["CAPITAL_DEMO", "IS_DEMO", "DEMO"], "false").lower() == "true"
+
+EPIC = get_env_any(["CAPITAL_EPIC", "EPIC"], "GOLD")
+RESOLUTION = get_env_any(["CANDLE_RESOLUTION", "RESOLUTION", "TF"], "MINUTE_2")
+TARGET_PROFIT_USD = float(get_env_any(["TARGET_PROFIT_USD"], "0.15"))
+ORDER_SIZE = float(get_env_any(["ORDER_SIZE"], "0.02"))
+MIN_BALANCE_USD = float(get_env_any(["MIN_BALANCE_USD"], "1.50"))
+ADX_MIN = float(get_env_any(["ADX_MIN"], "20.0"))
+LOOP_INTERVAL_SEC = int(get_env_any(["LOOP_INTERVAL_SEC"], "20"))
+PORT = int(get_env_any(["PORT"], "10000"))
+DRY_RUN = get_env_any(["DRY_RUN"], "true").lower() == "true"
 
 BASE_URL = (
     "https://demo-api-capital.backend-capital.com/api/v1"
@@ -103,7 +122,6 @@ def check_soft_signal(df: pd.DataFrame, adx_min: float = 20.0):
 
     adx_ok = float(last["adx"]) > adx_min
 
-    # Son 2 bağlı şamda EMA20 / EMA50 kəsişməsi
     cross_long = (
         (prev2["ema20"] <= prev2["ema50"] and prev1["ema20"] > prev1["ema50"])
         or (prev1["ema20"] <= prev1["ema50"] and last["ema20"] > last["ema50"])
@@ -113,7 +131,6 @@ def check_soft_signal(df: pd.DataFrame, adx_min: float = 20.0):
         or (prev1["ema20"] >= prev1["ema50"] and last["ema20"] < last["ema50"])
     )
 
-    # Trend yönündə EMA20 geriçəkilmə və təsdiq şamı
     pullback_long = (
         adx_ok
         and last["ema20"] > last["ema50"]
@@ -144,6 +161,16 @@ class CapitalClient:
         self.x_security_token = None
 
     def create_session(self):
+        if not API_KEY or not IDENTIFIER or not API_PASSWORD:
+            missing = []
+            if not API_KEY:
+                missing.append("CAPITAL_API_KEY")
+            if not IDENTIFIER:
+                missing.append("CAPITAL_IDENTIFIER")
+            if not API_PASSWORD:
+                missing.append("CAPITAL_PASSWORD")
+            raise RuntimeError(f"Çatışmayan env dəyişənləri: {', '.join(missing)}")
+
         url = f"{BASE_URL}/session"
         headers = {
             "X-CAP-API-KEY": API_KEY,
