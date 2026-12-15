@@ -50,38 +50,46 @@ def start_health_server():
 
 # --- İNDİKATORLAR ---
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    out = df.copy()
     for col in ["open", "high", "low", "close"]:
-        df[col] = df[col].astype(float)
+        out[col] = pd.to_numeric(out[col], errors="coerce")
 
-    df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
-    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+    out = out.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    if len(out) < 20:
+        return pd.DataFrame()
 
-    prev_close = df["close"].shift(1)
+    out["ema20"] = out["close"].ewm(span=20, adjust=False).mean()
+    out["ema50"] = out["close"].ewm(span=50, adjust=False).mean()
+
+    prev_close = out["close"].shift(1)
     tr = pd.concat(
         [
-            df["high"] - df["low"],
-            (df["high"] - prev_close).abs(),
-            (df["low"] - prev_close).abs(),
+            out["high"] - out["low"],
+            (out["high"] - prev_close).abs(),
+            (out["low"] - prev_close).abs(),
         ],
         axis=1,
     ).max(axis=1)
-    df["atr"] = tr.rolling(14).mean()
+    out["atr"] = tr.rolling(14).mean()
 
-    up_move = df["high"] - df["high"].shift(1)
-    down_move = df["low"].shift(1) - df["low"]
+    up_move = out["high"] - out["high"].shift(1)
+    down_move = out["low"].shift(1) - out["low"]
 
     plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
     minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
 
     atr14 = tr.rolling(14).mean().replace(0, np.nan)
-    plus_di = 100.0 * pd.Series(plus_dm, index=df.index).rolling(14).mean() / atr14
-    minus_di = 100.0 * pd.Series(minus_dm, index=df.index).rolling(14).mean() / atr14
+    plus_di = 100.0 * pd.Series(plus_dm, index=out.index).rolling(14).mean() / atr14
+    minus_di = 100.0 * pd.Series(minus_dm, index=out.index).rolling(14).mean() / atr14
 
     dx = ((plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)) * 100.0
-    df["adx"] = dx.rolling(14).mean()
+    out["adx"] = dx.rolling(14).mean()
 
-    return df.dropna().reset_index(drop=True)
+    out = out.dropna(subset=["ema20", "ema50", "atr", "adx"]).reset_index(drop=True)
+    return out
 
 
 # --- YUMŞALDILMIŞ SİQNAL MƏNTİQİ ---
@@ -175,7 +183,7 @@ class CapitalClient:
         curr = acc.get("currency", "USD")
         return bal, curr
 
-    def get_candles(self, epic: str, resolution: str, max_points: int = 120) -> pd.DataFrame:
+    def get_candles(self, epic: str, resolution: str, max_points: int = 200) -> pd.DataFrame:
         url = f"{BASE_URL}/prices/{epic}"
         params = {"resolution": resolution, "max": max_points}
         resp = self.session.get(url, headers=self._auth_headers(), params=params, timeout=15)
@@ -250,7 +258,7 @@ def main():
                 time.sleep(LOOP_INTERVAL_SEC)
                 continue
 
-            raw_df = client.get_candles(EPIC, RESOLUTION, max_points=120)
+            raw_df = client.get_candles(EPIC, RESOLUTION, max_points=200)
             df = compute_indicators(raw_df)
 
             if len(df) >= 4:
@@ -273,13 +281,12 @@ def main():
                         sl_dist = max(atr_val * 0.8, 0.6)
                         tp_dist = max(atr_val * 1.2, 0.8)
                         client.open_position(EPIC, signal, ORDER_SIZE, sl_dist, tp_dist)
-                        last_processed_candle = candle_time
                     else:
                         print(
                             f"[SİQNAL YOXDUR] Yumşaldılmış EMA20/EMA50 kəsişmə/geriçəkilmə və ya ADX>{int(ADX_MIN)} şərti ödənməyib.",
                             flush=True,
                         )
-                        last_processed_candle = candle_time
+                    last_processed_candle = candle_time
             else:
                 print("[ANALİZ] İndikatorlar üçün kifayət qədər şam toplanmayıb.", flush=True)
 
